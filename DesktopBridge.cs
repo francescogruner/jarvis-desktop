@@ -28,7 +28,7 @@ class DesktopBridge {
  static string Id(string x){using(var sha=SHA256.Create())return BitConverter.ToString(sha.ComputeHash(Encoding.UTF8.GetBytes(x))).Replace("-","");}
  static string Clean(string x){return Regex.Replace(x??"",@"[\p{C}\s]+"," ").Trim();}
  static string Title(IntPtr h){var b=new StringBuilder(500);GetWindowText(h,b,b.Capacity);return Clean(b.ToString());}
- public class Req {public string op{get;set;}public string win{get;set;} public string id{get;set;}public string text{get;set;}public int restrictPid{get;set;}public int? x{get;set;}public int? y{get;set;}public uint? since{get;set;}}
+ public class Req {public string op{get;set;}public string win{get;set;} public string id{get;set;}public string text{get;set;}public int restrictPid{get;set;}public int? x{get;set;}public int? y{get;set;}public uint? since{get;set;}public string fingerprint{get;set;}}
  class Window {public IntPtr h;public uint pid;public string title,app,key,instance;}
  static Window Inspect(IntPtr h,int only) {
   uint pid;GetWindowThreadProcessId(h,out pid);
@@ -338,6 +338,140 @@ class DesktopBridge {
   }
   return new{ok=true};
  }
+ // Cattura solo il client della finestra autorizzata. Nessuna copia dal desktop.
+ [DllImport("user32.dll")] static extern bool GetClientRect(IntPtr h,out Rect r);
+ [DllImport("user32.dll")] static extern bool ClientToScreen(IntPtr h,ref PhysicalPoint point);
+ [DllImport("user32.dll")] static extern bool PrintWindow(IntPtr h,IntPtr dc,uint flags);
+ [DllImport("user32.dll")] static extern bool GetWindowDisplayAffinity(IntPtr h,out uint affinity);
+ [DllImport("user32.dll")] static extern bool IsWindowEnabled(IntPtr h);
+ [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern int GetClassName(IntPtr h,StringBuilder name,int n);
+ static bool Protected(string label){
+  return blocked.IsMatch(label)||sensitive.IsMatch(label)||protectedInput.IsMatch(label)||
+   Regex.IsMatch(label,@"(?i)\b(?:jarvis desktop|jarvis sul pc|gestore password|password manager|login|[0-9]{6,}|sk-[\w-]{12,})\b");
+ }
+ static System.Drawing.Rectangle Client(Window w,Req req){
+  CheckInput(req);
+  Require(GetForegroundWindow()==w.h&&!IsIconic(w.h)&&IsWindowEnabled(w.h)&&
+    Inspect(w.h,req.restrictPid).key==req.win&&!Protected(w.title)&&!Protected(w.app));
+  uint affinity;
+  Require(GetWindowDisplayAffinity(w.h,out affinity)&&affinity==0);
+  Rect r;
+  Require(GetClientRect(w.h,out r)&&r.right>=16&&r.bottom>=16&&
+    r.right<=8192&&r.bottom<=8192&&(long)r.right*r.bottom<=12582912);
+  var origin=new PhysicalPoint();
+  Require(ClientToScreen(w.h,ref origin));
+  return new System.Drawing.Rectangle(origin.x,origin.y,r.right,r.bottom);
+ }
+ static void CheckSecrets(Window w){
+  var root=AutomationElement.FromHandle(w.h);
+  var passwords=new AndCondition(new PropertyCondition(AutomationElement.IsPasswordProperty,true),
+    new PropertyCondition(AutomationElement.IsOffscreenProperty,false));
+  Require(root!=null&&!root.Current.IsPassword&&root.FindFirst(TreeScope.Descendants,passwords)==null);
+ }
+ static string Fingerprint(System.Drawing.Bitmap bmp,string key,System.Drawing.Rectangle client){
+  var data=bmp.LockBits(new System.Drawing.Rectangle(0,0,bmp.Width,bmp.Height),
+     System.Drawing.Imaging.ImageLockMode.ReadOnly,System.Drawing.Imaging.PixelFormat.Format32bppRgb);
+  try{
+   Require(data.Stride==bmp.Width*4);
+   byte[] pixels=new byte[data.Stride*bmp.Height];
+   Marshal.Copy(data.Scan0,pixels,0,pixels.Length);
+   bool varied=false;
+   for(int i=0;i<pixels.Length;i+=4){
+    pixels[i+3]=0; // byte di riempimento GDI
+    if(!varied&&(pixels[i]!=pixels[0]||pixels[i+1]!=pixels[1]||pixels[i+2]!=pixels[2]))varied=true;
+   }
+   Require(varied); // applicazioni che non consentono PrintWindow
+   using(var sha=SHA256.Create())
+    return Id(key+"|"+client.X+"|"+client.Y+"|"+client.Width+"|"+client.Height+"|"+
+     Convert.ToBase64String(sha.ComputeHash(pixels)));
+  }finally{bmp.UnlockBits(data);}
+ }
+ static object Preview(System.Drawing.Bitmap bmp,System.Drawing.Rectangle r,string hash){
+  double scale=Math.Min(1,Math.Min(1280.0/r.Width,800.0/r.Height));
+  for(int n=0;n<5;n++,scale*=.75){
+   int width=Math.Max(1,(int)Math.Round(r.Width*scale)),height=Math.Max(1,(int)Math.Round(r.Height*scale));
+   using(var rgb=new System.Drawing.Bitmap(width,height,System.Drawing.Imaging.PixelFormat.Format24bppRgb))
+   using(var stream=new System.IO.MemoryStream()){
+    using(var g=System.Drawing.Graphics.FromImage(rgb)){
+     g.InterpolationMode=System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
+     g.DrawImage(bmp,new System.Drawing.Rectangle(0,0,width,height),0,0,r.Width,r.Height,System.Drawing.GraphicsUnit.Pixel);
+    }
+    rgb.Save(stream,System.Drawing.Imaging.ImageFormat.Png);
+    if(stream.Length<=960*1024)return new {ok=true,image=Convert.ToBase64String(stream.ToArray()),width,height,
+      left=r.X,top=r.Y,clientWidth=r.Width,clientHeight=r.Height,fingerprint=hash};
+   }
+  }
+  throw new InvalidOperationException();
+ }
+ static object Capture(Window w,Req req){
+  var r=Client(w,req);
+  CheckSecrets(w);
+  using(var bmp=new System.Drawing.Bitmap(r.Width,r.Height,System.Drawing.Imaging.PixelFormat.Format32bppRgb)){
+   using(var g=System.Drawing.Graphics.FromImage(bmp)){
+    IntPtr dc=g.GetHdc();
+    try{Require(PrintWindow(w.h,dc,3));}finally{g.ReleaseHdc(dc);} // PW_CLIENTONLY | PW_RENDERFULLCONTENT
+   }
+   CheckSecrets(w);
+   string hash=Fingerprint(bmp,w.key,r);
+   object output=null;
+   if(req.op=="snapshot")output=Preview(bmp,r,hash);
+   else Require(hash==req.fingerprint);
+   Require(r==Client(w,req));
+   return output;
+  }
+ }
+ static void Canvas(Window w,Req req,PhysicalPoint p){
+  var r=Client(w,req);
+  r.Inflate(-3,-3);
+  Require(r.Contains(p.x,p.y)&&MonitorFromPoint(p,0)!=IntPtr.Zero);
+  var handle=WindowFromPoint(p);
+  uint pid;
+  Require(GetAncestor(handle,2)==w.h&&GetWindowThreadProcessId(handle,out pid)!=0&&pid==w.pid&&IsWindowEnabled(handle));
+  var cls=new StringBuilder(240);
+  Require(GetClassName(handle,cls,cls.Capacity)>0&&!Protected(cls.ToString())&&
+   !Regex.IsMatch(cls.ToString(),@"(?i)richedit|edit|combobox|button|terminal|console|credential|password"));
+  // Una superficie grafica può avere solo la finestra o un riquadro di
+  // accessibilità. Un elemento azionabile deve invece passare da drive.
+  var hit=AutomationElement.FromPoint(new System.Windows.Point(p.x,p.y));
+  for(int i=0;hit!=null&&i<32;i++){
+   var c=hit.Current;
+   Require(c.ProcessId==w.pid&&!c.IsPassword&&c.IsEnabled&&!c.IsOffscreen&&
+     !Protected(Clean(c.Name))&&!Protected(Clean(c.AutomationId)));
+   var t=c.ControlType;
+   Require(t==ControlType.Window||t==ControlType.Pane||t==ControlType.Custom||
+     t==ControlType.Document||t==ControlType.Group||t==ControlType.Image);
+   object ignored;
+   foreach(var pattern in new[]{InvokePattern.Pattern,TogglePattern.Pattern,SelectionItemPattern.Pattern,
+                               ExpandCollapsePattern.Pattern,ValuePattern.Pattern})
+    Require(!hit.TryGetCurrentPattern(pattern,out ignored));
+   if(c.NativeWindowHandle==w.h.ToInt32())return;
+   hit=TreeWalker.RawViewWalker.GetParent(hit);
+  }
+  throw new InvalidOperationException();
+ }
+ static object Visual(Window w,Req req){
+  Require(String.IsNullOrEmpty(req.id)&&String.IsNullOrEmpty(req.text));
+  if(req.op=="snapshot"){
+   Require(!req.x.HasValue&&!req.y.HasValue&&String.IsNullOrEmpty(req.fingerprint));
+   return Capture(w,req);
+  }
+  Require(req.op=="visual"&&req.since.HasValue&&req.x.HasValue&&req.y.HasValue&&
+    Regex.IsMatch(req.fingerprint??"",@"\A[A-F0-9]{64}\z"));
+  var p=new PhysicalPoint{x=req.x.Value,y=req.y.Value};
+  var gesture=new Gesture{window=w,req=req,target=p,foreground=w.h};
+  Require(GetCursorPos(out gesture.at));
+  gesture.Guard(false);
+  Canvas(w,req,p);
+  Capture(w,req);
+  gesture.Guard(false);
+  gesture.Move();
+  System.Threading.Thread.Sleep(60);
+  gesture.Guard(true);
+  Canvas(w,req,p);
+  Capture(w,req);
+  gesture.Send(true,Pointer(2),Pointer(4));
+  return new{ok=true};
+ }
  static object Run(Req r){
   var windows=Windows(r.restrictPid);
   if(r.op=="list")return new {windows=windows.Select(w=>new{key=w.key,title=w.title,app=w.app,instance=w.instance,focus=w.h==GetForegroundWindow()}).ToArray()};
@@ -348,6 +482,7 @@ class DesktopBridge {
    SetForegroundWindow(w0.h);System.Threading.Thread.Sleep(85);
    return new {ok=GetForegroundWindow()==w0.h};
   }
+  if(r.op=="snapshot"||r.op=="visual")return Visual(w0,r);
   if(r.op=="read")return VisibleText(w0,r);
   var items=Controls(w0);
   if(r.op=="drive"||r.op=="hover")return Drive(w0,r,items);

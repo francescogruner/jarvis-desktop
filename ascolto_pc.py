@@ -30,7 +30,7 @@ class Ascolto:
             await self.close()
         await self.emit(k,msg,**args)
 
-    async def avvia(self,modello,nativo):
+    async def avvia(self,modello,nativo,haru=None):
         await self.close()
         seq=self.turn
         if modello is None or modello.cloud:raise ValueError()
@@ -38,7 +38,13 @@ class Ascolto:
         self.modello=modello
         self.nativo=nativo is True
         self.on=True
-        if self.nativo:self.duplex.start()
+        if self.nativo:
+            if haru is not None:
+                from haru_locale import Haru
+                self.duplex=Haru(self._audio,*haru)
+            else:
+                self.duplex=Duplex(self._audio)
+            self.duplex.start()
         return True
 
     async def close(self):
@@ -56,7 +62,9 @@ class Ascolto:
 
     async def pcm(self,buf):
         if self.on:
-            if self.nativo:self.duplex.input(buf)
+            if self.nativo:
+                if not self.duplex.ready:return
+                self.duplex.input(buf)
             await self.voice.feed(buf)
 
     async def evento(self,k,msg='',**args):

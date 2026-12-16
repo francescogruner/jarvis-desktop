@@ -10,14 +10,17 @@ const cloud=()=>document.querySelector("input[name=backend]:checked").value==="o
 const tx=(k,fields={})=>{if(socket.readyState===1)socket.send(JSON.stringify({k,...fields}))}
 const status=(text,heading="Stato")=>{$("heading").textContent=heading;$("status").textContent=text}
 function hideApproval(){
+  $('puntoVisivo').hidden=true;$('puntoVisivo').removeAttribute("src")
   approval=null;$("decision").hidden=true;$("action").textContent=""
 }
+$("duplex").onchange=()=>{$("nativeRow").hidden=$("duplexNote").hidden=!$("duplex").checked}
 function promptMode(){
   $("consents").hidden=!cloud();$("modelRow").hidden=cloud()
   $("engine").textContent=cloud()?"API OpenAI a pagamento. Servono la chiave nel processo locale e l’accesso ai modelli scelti. La voce usa GPT-Live per un massimo di 5 minuti per sessione.":"Usa un modello sul PC tramite Ollama o LM Studio. Per parlare serve anche Vosk."
   $("voiceLabel").textContent=cloud()?"Invia il microfono a GPT-Live e attiva la voce a pagamento":"Usa la voce italiana offline"
   $("duplexRow").hidden=$("duplexNote").hidden=cloud()||!$("voice").checked
   if($("duplexRow").hidden)$("duplex").checked=false
+  $("nativeRow").hidden=$("duplexNote").hidden=!$("duplex").checked
   $("early").disabled=!$("voice").checked
   if(!$("voice").checked)$("early").checked=false
 }
@@ -174,7 +177,7 @@ $("start").onclick=()=>{
   $("audio").textContent=$("voice").checked?"Avvio voce…":"Microfono spento"
   $("keyboard").textContent="Esc ferma la sessione in Jarvis."
   status("Preparo il modello…")
-  tx("start",{mode:cloud()?"openai":"locale",model:$("model").value,consent:$("consent").checked,images:$("images").checked,voice:$("voice").checked,early:$("early").checked,drive:$("drive").checked,duplex:$("duplex").checked})
+  tx("start",{mode:cloud()?"openai":"locale",model:$("model").value,consent:$("consent").checked,images:$("images").checked,voice:$("voice").checked,early:$("early").checked,drive:$("drive").checked,duplex:$("duplex").checked,haru:$("duplex").checked&&$("native").value==="haru"})
 }
 $("stop").onclick=()=>shutdown()
 $("cut").onclick=$("cancel").onclick=cut
@@ -240,6 +243,9 @@ socket.onmessage=({data})=>{
   }
   if(k==="reset"){voice?.quiet();out?.clear();hideApproval();$("partial").textContent="";status(msg);return}
   if(k==="propostaPC"){
+    const punto=$('puntoVisivo')
+    punto.hidden=!d.preview
+    if(d.preview)punto.src='data:image/jpeg;base64,'+d.preview
     approval=d.token;$("action").textContent=msg;$("decision").hidden=false
     $("cancel").focus();status("In attesa della tua scelta.")
     report("C’è una proposta da verificare sul PC. Attendo la conferma.",false)

@@ -16,7 +16,7 @@ def build(dest):
     fx = Path(os.environ["WINDIR"]) / r"Microsoft.NET\Framework64\v4.0.30319"
     libs = [fx / "WPF" / (name + ".dll") for name in
             ("UIAutomationClient", "UIAutomationTypes", "WindowsBase")]
-    for name, refs in (("DesktopBridge", libs + ["System.Web.Extensions.dll"]),
+    for name, refs in (("DesktopBridge", libs + ["System.Web.Extensions.dll", "System.Drawing.dll"]),
                        ("Laboratorio", ["System.Windows.Forms.dll", "System.Drawing.dll"])):
         sp.run([str(fx / "csc.exe"), "/nologo", "/target:exe", "/codepage:65001",
                 *(f"/r:{ref}" for ref in refs), f"/out:{dest / name}.exe", ROOT / f"{name}.cs"],

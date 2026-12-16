@@ -26,10 +26,12 @@
   <label><input type="checkbox" id="images"> Posso inviare anche fotogrammi dello schermo condiviso durante il lavoro.</label>
  </div>
  <label><input type="checkbox" id="drive"> Usa mouse e tastiera reali</label>
- <p class="note">Clic, testo e scorrimento richiedono il tuo OK. Se riprendi il mouse, Jarvis si ferma.</p>
+ <p class="note">Clic, testo e scorrimento richiedono il tuo OK. Per un oggetto disegnato puoi approvare una foto della finestra e controllare il punto prima del clic.</p>
  <label><input type="checkbox" id="voice"> <span id="voiceLabel">Usa la voce italiana offline</span></label>
  <label id="duplexRow" hidden><input type="checkbox" id="duplex"> Collega un modello vocale full duplex</label>
- <p class="note" id="duplexNote" hidden>Richiede un server vocale sul PC. Con la voce italiana standard puoi già parlare e interrompere Jarvis.</p>
+ <label id="nativeRow" hidden>Motore vocale
+ <select id="native"><option value="server">Server vocale locale</option><option value="haru">Haru 4B · GPU del PC</option></select></label>
+ <p class="note" id="duplexNote" hidden>Haru richiede pesi e ambiente CUDA separati. Italiano sperimentale. Puoi già interrompere la voce italiana standard.</p>
  <label><input type="checkbox" id="early" disabled> Anticipa i movimenti mentre parlo</label>
  <p class="note">Dopo due riconoscimenti coerenti Jarvis può portare avanti una finestra. Con il mouse reale può anche cercare il pulsante nella finestra attiva e raggiungerlo prima del tuo OK. Il clic attende la conferma.</p>
  <button id="start" disabled>Avvia sessione <span aria-hidden="true">→</span></button>
@@ -42,7 +44,7 @@
  <p id="partial"></p>
  <div id="decision" hidden>
   <h2>Confermi questo passaggio?</h2>
-  <p id="action"></p>
+  <p id="action"></p><img id="puntoVisivo" hidden alt="Verifica il punto cerchiato prima di autorizzare il clic">
   <div class="tools"><button id="cancel">Annulla</button><button class="gold" id="approve">Approva una volta</button></div>
  </div>
  <form id="ask">

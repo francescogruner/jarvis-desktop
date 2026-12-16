@@ -119,7 +119,7 @@ class Session:
         await self.emit('ready',provider.nome)
         self.hotkey=A.create_task(arresto_globale(self,self.rev))
         if not cloud and d.get('voice') is True:
-            self.local_voice=bool(await self.ascolto.avvia(provider,d.get('duplex') is True))
+            self.local_voice=bool(await self.ascolto.avvia(provider,d.get('duplex') is True,() if d.get('haru') is True else None))
             if self.local_voice and self.configured:await self.emit('mic','Microfono disponibile.')
 
     async def signal(self,sdp,rev):
@@ -219,7 +219,7 @@ async def serve(port=0):
         if req.host!=host:raise web.HTTPForbidden()
         return web.FileResponse(BASE/FILES[req.path],headers={
             'Cache-Control':'no-store','X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer',
-            'Content-Security-Policy':"default-src 'self'; connect-src 'self' ws://"+host+"; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'; media-src 'self' blob:; worker-src 'self'"})
+            'Content-Security-Policy':"default-src 'self'; connect-src 'self' ws://"+host+"; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'; img-src 'self' data:; media-src 'self' blob:; worker-src 'self'"})
     async def connect(req):
         if req.host!=host or req.headers.get('Origin')!='http://'+host or state['busy'] or state['used']:
             raise web.HTTPForbidden()

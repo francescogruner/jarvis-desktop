@@ -58,7 +58,25 @@ Il microfono continua ad ascoltare mentre senti la risposta. Vosk trascrive in i
 
 #### Modello vocale full duplex facoltativo
 
-Per provare un singolo modello che riceve e produce audio contemporaneamente, avvia prima un server vocale sullo stesso PC. Poi seleziona **Collega un modello vocale full duplex**. Occorrono comunque Vosk e il modello delle azioni. La trascrizione locale resta il canale per i comandi e il server vocale non può approvare gesti né eseguire strumenti.
+Seleziona **Collega un modello vocale full duplex** e scegli il motore. Vosk continua a trascrivere la voce per il pianificatore. L’audio prodotto dal modello vocale non può approvare gesti o impartire comandi. Usa le cuffie per ridurre il ritorno acustico.
+
+**Haru 4B · GPU del PC** avvia un processo locale quando attivi la voce. Puoi provare [Haru](https://github.com/higurashi-ai/Haru) con una GPU NVIDIA compatibile. L’italiano è sperimentale. Nelle prove il modello ha talvolta ripetuto o frainteso le domande. Per l’uso quotidiano in italiano consigliamo la voce standard.
+
+Esempio per Windows con Python 3.12 e driver compatibile CUDA 12.8, dalla cartella del progetto. Il modello richiede circa 10,6 GB di download oltre alle librerie. Scegli un percorso breve su Windows.
+
+~~~powershell
+py -3.12 -m venv .haru
+.\.haru\Scripts\python.exe -m pip install torch==2.9.1 --index-url https://download.pytorch.org/whl/cu128
+.\.haru\Scripts\python.exe -m pip install haru-speech==0.2.1 transformers==5.27.1
+.\.haru\Scripts\hf.exe download higurashi-ai/Haru-4B --revision 8d6e83bcd3701a76fc27a764965665da1df7da78 --local-dir modelli/Haru-4B
+$env:JARVIS_HARU_PYTHON = (Resolve-Path .\.haru\Scripts\python.exe).Path
+$env:JARVIS_HARU_MODEL = (Resolve-Path .\modelli\Haru-4B).Path
+.\.venv\Scripts\python.exe jarvis.py
+~~~
+
+Verifica che ci sia memoria libera anche per il modello delle azioni. Haru da solo ha usato circa 10 GiB di memoria allocata da PyTorch sul PC di prova. Attendi **Haru 4B pronto** prima di parlare. Audio in ingresso e uscita viaggiano tra processi locali senza aprire un nuovo server. Il modello riceve blocchi da 133 ms e la sessione dura al massimo circa 15 minuti. Stop chiude anche il processo GPU. Puoi impostare __JARVIS_HARU_GUIDA__ sul percorso di una breve registrazione vocale che hai il diritto di usare. Nessun campione è incluso.
+
+**Server vocale locale** richiede un servizio compatibile già attivo.
 
 Il profilo __sophon__ è predisposto per [Sophon Realtime](https://github.com/adventists-ai/sophon-realtime). Esempio per un servizio già attivo sulla porta 8780, nella stessa finestra di PowerShell in cui avvierai Jarvis.
 
@@ -80,7 +98,7 @@ Imposta `JARVIS_OPENAI_API_KEY` o `OPENAI_API_KEY` nell’ambiente del processo,
 
 ## Come decide e cosa può vedere
 
-Il modello sceglie un passo tra le app individuate e i controlli esposti da Windows UI Automation. Il ponte controlla di nuovo il bersaglio prima di agire. Dopo un gesto, Jarvis rilegge la finestra e cerca un riscontro. Il ciclo ha un limite di 12 passaggi. Se l’app disegna da sola i propri controlli, può mancare un bersaglio affidabile. In quel caso Jarvis può dare un’indicazione visiva o fermarsi. Non esegue script generati dal modello.
+Il modello sceglie un passo tra le app individuate e i controlli esposti da Windows UI Automation. Il ponte controlla di nuovo il bersaglio prima di agire. Dopo un gesto, Jarvis rilegge la finestra e cerca un riscontro. Il ciclo ha un limite di 12 passaggi. Se l’app disegna da sola i propri controlli, può mancare un bersaglio affidabile. Per questi casi è disponibile il clic visivo con conferma. Non esegue script generati dal modello.
 
 **Condividi schermo** acquisisce la superficie scelta dal selettore del browser. Per seguire più app scegli lo schermo intero. Il client campiona fino a quattro volte al secondo e conserva fino a tre fotogrammi in memoria. Nell’analisi visiva usa al massimo due immagini recenti per decisione. Un’immagine scaduta viene esclusa. La condivisione può rivelare dati privati anche nelle notifiche. Chiudi i contenuti riservati prima di iniziare.
 
@@ -93,6 +111,16 @@ Per impostazione predefinita Jarvis usa i comandi accessibili delle applicazioni
 Con **Anticipa i movimenti mentre parlo**, dopo due riconoscimenti coerenti Jarvis può portare avanti una finestra già aperta. Con il mouse reale attivo può anche leggere localmente i nomi dei controlli della finestra in primo piano e raggiungere un pulsante univoco mentre finisci di parlare. La finestra o il puntatore possono cambiare prima della tua correzione. Il clic, la digitazione, lo scorrimento e la lettura della finestra da parte del modello attendono l’approvazione.
 
 Funziona tra applicazioni diverse, entro i limiti dei controlli identificabili. Finestre elevate, password, terminali e scorciatoie arbitrarie sono esclusi. Non affidare all’agente dati sensibili o operazioni irreversibili. Le protezioni e le verifiche automatiche possono sbagliare.
+
+### Clic su un oggetto disegnato
+
+Con **Usa mouse e tastiera reali** e un modello visivo puoi chiedere un clic su un oggetto privo di controllo accessibile. Per esempio «Clicca sul rettangolo verde nel disegno». Il modello può scegliere il percorso visivo quando il bersaglio manca. La condivisione video continua è facoltativa. Con OpenAI serve anche il consenso per le immagini.
+
+1. Approva l’analisi dell’immagine della finestra scelta. Il contenuto dell’intera area client va al modello selezionato. Chiudi prima i dati riservati.
+2. Torna alla finestra con Alt+Tab. Se Jarvis identifica il punto, mostra nel pannello un’anteprima con il bersaglio cerchiato.
+3. Verifica sia la posizione sia le conseguenze. Se approvi, torna alla finestra. Il ponte controlla l’identità, i pixel e la geometria prima e dopo lo spostamento del mouse. Esegue al massimo un clic e controlla localmente se la vista è cambiata.
+
+Un oggetto disegnato può essere ambiguo. Non approvare azioni delicate. Animazioni, video, cambiamenti al passaggio del mouse, superfici protette e app che non supportano la cattura della finestra possono bloccare il gesto. Il controllo finale rileva un cambiamento visivo, senza garantire che il compito sia riuscito.
 
 ## Verifiche
 

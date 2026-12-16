@@ -225,13 +225,13 @@ class Agente:
         if asyncio.current_task() is not self.task:
             raise asyncio.CancelledError
 
-    async def _approva(self, msg):
+    async def _approva(self, msg, *, immagine=None):
         self._attivo()
         p = Attesa(secrets.token_urlsafe(24), time.monotonic()+VALIDITA,
                    asyncio.get_running_loop().create_future())
         self.pending = p
         try:
-            await self.emit('propostaPC', msg, token=p.token)
+            await self.emit('propostaPC', msg, token=p.token, **({'preview':immagine} if immagine else {}))
             await asyncio.wait_for(p.futuro, max(.01, p.termine-time.monotonic()))
             self._attivo()
             if time.monotonic() > p.termine:
@@ -440,6 +440,9 @@ class Agente:
         # Il servizio locale tronca i prompt oltre 14 800 caratteri.
         def prepara():
             regole = _PROMPT
+            if vista and self.drive:
+                regole += ('\nSe il bersaglio richiesto non è tra i controlli accessibili e la richiesta è di fare clic, '
+                           'scegli indica per chiedere una verifica visiva. Non usare pulsanti diversi.\n')
             if vista is None:
                 # Un modello visivo potrebbe scambiare l'indice della finestra
                 # per quello del pulsante prima di aver letto i controlli.
@@ -465,7 +468,7 @@ class Agente:
         if set(risposta)-{'azione','indice','testo','prova'}:
             raise Interrotto('Non ho ricevuto una scelta valida. Nessun altro gesto eseguito.')
         op = risposta.get('azione')
-        if op == 'indica' and not (con_frame and vista):
+        if op == 'indica' and not ((con_frame or self.drive) and vista):
             raise Interrotto('Non ho una vista aggiornata per indicare il punto.')
         campo = {'osserva':'finestre', 'mostra':'finestre', 'apri':'programmi',
                  'web':'programmi', 'usa':'controlli'}.get(op)
@@ -558,6 +561,9 @@ Se non è finito usa {"azione":"continua"}. Per chiedere aiuto usa {"azione":"ch
                     raise Interrotto(_pulito(value,320) or 'Puoi precisare la richiesta?')
                 return await self._conclusione(decisione,vista,storia)
             if op == 'indica':
+                from clic_visivo import possibile, clic
+                if possibile(self,goal):
+                    return await clic(self,goal,vista.win)
                 if not value.strip() or VIETATO.search(value) or not catalogo.consentita(value):
                     raise Interrotto('Indicazione non verificabile. Nessun clic eseguito.')
                 await self._stessa(vista.win)
@@ -591,6 +597,10 @@ Se non è finito usa {"azione":"continua"}. Per chiedere aiuto usa {"azione":"ch
                                     +_pulito(w['title'],110)+'» per questo incarico?')
                 vista = await self._leggi(w)
                 esito = 'Vista disponibile · '+_appw(w)
+                if not vista.items:
+                    from clic_visivo import possibile, clic
+                    if possibile(self,goal):
+                        return await clic(self,goal,vista.win)
                 if not vista.items and not vista.text and not self.visual:
                     raise Interrotto('La finestra non espone testo o controlli leggibili. Portala davanti e riprova.')
             elif op == 'usa':
