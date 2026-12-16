@@ -1,6 +1,7 @@
 """Sessione di lavoro desktop. Fotogrammi volatili, comandi espliciti e revoca delle proposte."""
 import asyncio as A
 import re
+import json
 import time
 from collections import deque
 from desktop import canon, helper
@@ -87,112 +88,143 @@ class Piano:
         return result
 
 class Anticipo:
-    """Una frase parziale può solo mettere a fuoco o indicare, mai cliccare o digitare."""
+    """Su parlato incompleto sono ammessi solo focus e puntamento, mai clic o testo."""
+    OFF=re.compile(r'\b(?:stop|ferma|fermati|basta|annulla|interrompi|anzi|aspetta|invece|no|non|pausa|lascia stare)\b')
+    FOCUS=re.compile(r'(?:apri|aprire|mostra|mostrare|vai a|passa a|porta davanti|porta in primo piano) (?:la finestra di )?(.{2,110})')
+    POINTER=re.compile(r'(?:(?:premi|premere|clicca|cliccare|tocca|seleziona|selezionare)(?: su)?|(?:sposta|porta) il (?:mouse|puntatore) su) (?:il |la |sul |sulla )?(?:pulsante |bottone |voce )?(.{2,110})')
+
     def __init__(self,emit,only=0):
         self.emit=emit
         self.only=only
         self.drive=False
-        self.hover=False
-        self.task=None
+        self.model=None
         self.rev=0
-        self.prev=''
-        self.done=''
-        self.current=''
+        self.task=None
+        self.reset()
 
     def reset(self):
         self.rev+=1
-        self.prev=self.done=self.current=''
+        self.prev=self.current=self.done=''
+        self.focused=None
         self.hover=False
+        self.tried=False
         if self.task and not self.task.done():self.task.cancel()
         self.task=None
 
     def part(self,text):
         s=canon(text)
-        if re.search(r'\b(?:stop|ferma|basta|annulla|anzi|aspetta|invece|no|non)\b',s):
+        if not s or len(s)>430 or self.OFF.search(s):
             self.reset()
             return
-        if self.done:return
-        m=re.fullmatch(r'(?:(?:jarvis|computer|pc|windows) )?(?:apri|mostra|vai a|passa a|porta davanti) (?:la finestra di )?(.{2,110})',s)
-        hover=False
-        if not m and self.drive:
-            m=re.fullmatch(r'(?:(?:jarvis|computer|pc|windows) )?(?:(?:premi|clicca|tocca|seleziona)(?: su)?|(?:sposta|porta) il (?:mouse|puntatore) su) (?:il |la |sul |sulla )?(?:pulsante |bottone |voce )?(.{2,110})',s)
-            hover=bool(m)
-        if not m:
+        s=re.sub(r'^(?:(?:jarvis|giarvis|jervis|computer|pc|windows) )?(?:per favore )?(?:(?:mi )?(?:puoi|potresti|riesci a) )?', '', s)
+        if self.prev and not (s==self.prev or s.startswith(self.prev+' ')):
             self.reset()
-            return
-        if self.hover!=hover:
-            self.reset()
-            self.hover=hover
-        now=m[1]
-        prev,self.prev=self.prev,now
-        if not prev:return
-        common=[]
-        for a,b in zip(prev.split(),now.split()):
+        prev,self.prev=self.prev,s
+        if not prev or self.done:return
+        words=[]
+        for a,b in zip(prev.split(),s.split()):
             if a!=b:break
-            common.append(a)
-        if not common or (self.current and not (now==self.current or now.startswith(self.current+' '))):
-            self.reset()
-            self.hover=hover
-            self.prev=now
-            return
-        phrase=' '.join(common)
-        if self.task and not self.task.done():
-            if now==self.current or now.startswith(self.current+' '):return
-            self.rev+=1
-            self.task.cancel()
-        self.current=phrase
-        if hover:
-            # La frase può ancora cambiare. Osserva solo il nome dei pulsanti
-            # nella finestra attiva e non inviare la scansione a nessun modello.
-            self.task=A.create_task(self.indica(phrase,self.rev))
-        else:
-            self.task=A.create_task(self.focus(phrase,self.rev))
+            words.append(a)
+        stable=' '.join(words)
+        if not stable or stable==self.current:return
+        self.current=stable
+        if self.task and not self.task.done():return
+        first=re.split(r' (?:e poi|poi|e)(?: |$)',stable,maxsplit=1)[0]
+        if self.FOCUS.fullmatch(first) or (self.drive and self.POINTER.fullmatch(stable)) or (
+                self.model and not self.tried and len(words)>=4):
+            self.task=A.create_task(self._prepare(self.rev))
 
-    async def indica(self,phrase,rev):
-        from agente_pc import _filtra, _finestra_utilizzabile, _ultimo_input, _posizione
+    async def _prepare(self,rev):
+        from agente_pc import _ultimo_input
         try:
-            tick=_ultimo_input()
-            if tick is None:return
-            rows=(await helper('list',self.only))['windows']
-            active=[w for w in rows if w.get('focus') and _finestra_utilizzabile(w)]
-            if len(active)!=1 or rev!=self.rev:return
-            win=active[0]['key']
-            items=(await helper('scan',self.only,win=win))['items']
-            matches=[]
-            for item in _filtra(items):
-                name=canon(item['name'])
-                if len(name)<3 or not _posizione(item) or item['kind'] not in ('premi','seleziona','commuta','espandi'):continue
-                if phrase==name or any(phrase.startswith(name+' '+sep+' ') for sep in ('e','poi','nel','nella')):
-                    matches.append(item)
-            if rev!=self.rev or len(matches)!=1 or tick!=_ultimo_input() or not self.drive:return
-            self.done=win
-            result=await helper('hover',self.only,win=win,id=matches[0]['id'],since=tick)
-            if rev==self.rev and result.get('ok'):
-                await self.emit('anticipo','Ti seguo con il mouse. Il clic attende il tuo OK.')
+            tick=None if self.only else _ultimo_input()
+            if not self.only and tick is None:return
+            phrase=self.current
+            first=re.split(r' (?:e poi|poi|e)(?: |$)',phrase,maxsplit=1)[0]
+            m=self.FOCUS.fullmatch(first)
+            point=self.POINTER.fullmatch(phrase)
+            if m:
+                if not self.focused:await self.focus(m[1],rev,tick)
+                if rev!=self.rev or not self.focused or not self.drive:return
+                # Il bersaglio deve appartenere alla finestra appena verificata.
+                tail=re.split(r' (?:e poi|poi|e)(?: |$)',self.current,maxsplit=1)
+                if len(tail)!=2 or tail[0]!=first:return
+                point=self.POINTER.fullmatch(tail[1])
+                if not point:return
+            elif not point:
+                if self.tried or not self.model or getattr(self.model,'cloud',False):return
+                self.tried=True
+                # Solo il parlato stabile va al classificatore locale. Nessun titolo,
+                # fotogramma, elenco di finestre o testo letto dalle applicazioni.
+                prompt=('Classifica solo la frase italiana incompleta. Se richiede esplicitamente di '
+                        'passare a un programma aperto restituisci {"finestra":"nome esatto"}. '
+                        'Se chiede di raggiungere un controllo restituisci {"puntatore":"etichetta esatta"}. '
+                        'Copia le parole contigue dalla frase. Per ipotesi, citazioni, domande, '
+                        'testo da scrivere o dubbi restituisci {}. Frase: '+json.dumps(phrase,ensure_ascii=False))
+                data=json.loads(await A.wait_for(self.model.call('testo',prompt,48,True),2.2))
+                if rev!=self.rev or not isinstance(data,dict) or len(data)!=1:return
+                kind,name=next(iter(data.items()))
+                if not isinstance(name,str) or not 3<=len(name)<=75:return
+                name=canon(name)
+                if len(name)<3 or ' '+name+' ' not in ' '+phrase+' ':return
+                if kind=='finestra':
+                    return await self.focus(name,rev,tick,process_only=True)
+                if kind!='puntatore' or not self.drive:return
+                return await self.indica(name,rev,tick)
+            if point and self.drive and rev==self.rev:
+                await self.indica(point[1],rev,tick)
         except (Exception,A.CancelledError):
+            # La frase completa segue comunque il percorso ordinario.
             return
 
-    async def focus(self,phrase,rev):
-        try:
-            rows=(await helper('list',self.only))['windows']
-            choices=[]
-            for w in rows:
-                name=canon(w['app'])
-                if len(name)<3 or not catalogo.consentita(w['app']) or not catalogo.consentita(w['title']):continue
-                if any(phrase==n or phrase.startswith(n+' e ') or phrase.startswith(n+' poi ') for n in (name,canon(w['title'])) if len(n)>=3):
-                    choices.append(w)
-            if len(choices)!=1 or rev!=self.rev:return
-            w=choices[0]
-            if w.get('focus'):return
+    async def indica(self,phrase,rev,tick):
+        from agente_pc import _filtra, _finestra_utilizzabile, _ultimo_input, _posizione
+        if tick is None:tick=_ultimo_input()
+        if tick is None or not self.drive:return
+        rows=(await helper('list',self.only))['windows']
+        active=[w for w in rows if w.get('focus') and _finestra_utilizzabile(w)]
+        if len(active)!=1 or rev!=self.rev:return
+        win=active[0]['key']
+        if self.focused and self.focused!=win:return
+        items=(await helper('scan',self.only,win=win))['items']
+        matches=[]
+        for item in _filtra(items):
+            name=canon(item['name'])
+            if len(name)<3 or not _posizione(item) or item['kind'] not in ('premi','seleziona','commuta','espandi'):continue
+            if phrase==name or any(phrase.startswith(name+' '+sep+' ') for sep in ('e','poi','nel','nella')):
+                matches.append(item)
+        if rev!=self.rev or len(matches)!=1 or tick!=_ultimo_input() or not self.drive:return
+        self.done=win
+        result=await helper('hover',self.only,win=win,id=matches[0]['id'],since=tick)
+        if rev==self.rev and result.get('ok'):
+            await self.emit('anticipo','Ti seguo con il mouse. Il clic attende il tuo OK.')
+
+    async def focus(self,phrase,rev,tick,process_only=False):
+        from agente_pc import _finestra_utilizzabile, _ultimo_input
+        rows=(await helper('list',self.only))['windows']
+        if rev!=self.rev:return
+        names={phrase}
+        if not self.only:
+            # «Word» può comparire come WINWORD. L'associazione viene dal menu Start.
+            from agente_pc import _app_esatta
+            app=_app_esatta('apri '+phrase,await catalogo.applicazioni())
+            if app and app.processo:names.add(canon(app.processo))
+        choices=[]
+        for w in rows:
+            if not _finestra_utilizzabile(w) or not catalogo.consentita(w['title']):continue
+            if (len(canon(w['app']))>=3 and canon(w['app']) in names) or (
+                    not process_only and len(phrase)>=3 and canon(w['title'])==phrase):
+                choices.append(w)
+        if len(choices)!=1 or rev!=self.rev:return
+        w=choices[0]
+        if not w.get('focus'):
             current=(await helper('list',self.only))['windows']
             if rev!=self.rev or not any(x['key']==w['key'] for x in current):return
-            self.done=canon(w['app'])
-            result=await helper('focus',self.only,win=w['key'])
-            if rev!=self.rev:return
-            if result.get('ok'):
-                await self.emit('anticipo','Ho portato davanti '+w['app']+'. Continuo ad ascoltare.')
-        except (Exception,A.CancelledError):
-            return
+            if tick is not None and tick!=_ultimo_input():return
+            result=await helper('focus',self.only,win=w['key'],**({'since':tick} if tick is not None else {}))
+            if rev!=self.rev or not result.get('ok'):return
+            await self.emit('anticipo','Ho portato davanti '+w['app']+'. Continuo ad ascoltare.')
+        if rev==self.rev:self.focused=w['key']
 
 class Contesto:
     """Mantiene solo l'obiettivo del turno appena interrotto, mai il contenuto dello schermo."""

@@ -403,6 +403,7 @@ class DesktopBridge {
   }
   throw new InvalidOperationException();
  }
+ class FrameChanged:Exception {}
  static object Capture(Window w,Req req){
   var r=Client(w,req);
   CheckSecrets(w);
@@ -415,7 +416,7 @@ class DesktopBridge {
    string hash=Fingerprint(bmp,w.key,r);
    object output=null;
    if(req.op=="snapshot")output=Preview(bmp,r,hash);
-   else Require(hash==req.fingerprint);
+   else if(hash!=req.fingerprint)throw new FrameChanged();
    Require(r==Client(w,req));
    return output;
   }
@@ -459,18 +460,33 @@ class DesktopBridge {
     Regex.IsMatch(req.fingerprint??"",@"\A[A-F0-9]{64}\z"));
   var p=new PhysicalPoint{x=req.x.Value,y=req.y.Value};
   var gesture=new Gesture{window=w,req=req,target=p,foreground=w.h};
-  Require(GetCursorPos(out gesture.at));
-  gesture.Guard(false);
-  Canvas(w,req,p);
-  Capture(w,req);
-  gesture.Guard(false);
-  gesture.Move();
-  System.Threading.Thread.Sleep(60);
-  gesture.Guard(true);
-  Canvas(w,req,p);
-  Capture(w,req);
-  gesture.Send(true,Pointer(2),Pointer(4));
-  return new{ok=true};
+  string reason="interrupted";
+  bool moved=false;
+  try{
+   Require(GetCursorPos(out gesture.at));
+   gesture.Guard(false);
+   reason="target";
+   Canvas(w,req,p);
+   Capture(w,req);
+   reason="interrupted";
+   gesture.Guard(false);
+   gesture.Move();
+   moved=true;
+   System.Threading.Thread.Sleep(90);
+   gesture.Guard(true);
+   reason="target";
+   Canvas(w,req,p);
+   Capture(w,req);
+   // PrintWindow può richiedere tempo. Verifica nuovamente anche l'oggetto
+   // sotto il punto, per escludere un nuovo elemento interattivo sovrapposto.
+   Canvas(w,req,p);
+   reason="interrupted";
+   gesture.Guard(true);
+   reason="unverified";
+   gesture.Send(true,Pointer(2),Pointer(4));
+   return new{ok=true};
+  }catch(FrameChanged){return new{ok=false,reason=moved?"hover":"frame"};}
+  catch(Exception){return new{ok=false,reason=reason};}
  }
  static object Run(Req r){
   var windows=Windows(r.restrictPid);

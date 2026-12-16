@@ -76,6 +76,9 @@ class Ascolto:
         if not self.on:return
         if k=='interrompi':
             self.fermato=False
+            # Ferma anche i blocchi della risposta precedente ancora in arrivo.
+            # L'ingresso PCM resta attivo per tutta la nuova frase.
+            self.cut()
             self.interrompi()
             await self.emit('resetDialogo','Ti ascolto.')
         elif k=='parziale':

@@ -4,7 +4,7 @@ const credential=location.hash.slice(1)
 history.replaceState(null,"","/")
 const socket=new WebSocket("ws://"+location.host+"/session")
 let epoch=0,active=false,approval=null,voice=null,prevSpeaking=false
-let out=null,spoken="",pc=null,audio=null,channel=null,mic=null,turn="",timer=0,delegation=null,expires=0
+let out=null,spoken="",pc=null,audio=null,channel=null,mic=null,liveTurn=null,delegation=null,expires=0
 let video=null,shareEpoch=0,interval=0,pending=false,prior=null,count=0
 const cloud=()=>document.querySelector("input[name=backend]:checked").value==="openai"
 const tx=(k,fields={})=>{if(socket.readyState===1)socket.send(JSON.stringify({k,...fields}))}
@@ -81,7 +81,7 @@ $("screen").onclick=async()=>{
   }
 }
 function silence(){
-  clearTimeout(timer);turn="";voice?.quiet();out?.clear();hideApproval()
+  liveTurn?.reset();delegation=null;voice?.quiet();out?.clear();hideApproval()
 }
 function cut(){
   silence();tx("interrupt");$("partial").textContent=""
@@ -93,7 +93,7 @@ function shutdown(msg="Sessione chiusa."){
   channel?.close();pc?.close();audio?.pause()
   if(audio)audio.srcObject=null
   mic?.getTracks().forEach(t=>t.stop())
-  mic=pc=audio=channel=delegation=null
+  mic=pc=audio=channel=delegation=liveTurn=null
   tx("stop");$("steps").replaceChildren()
   $("work").hidden=true;$("setup").hidden=false;$("start").disabled=socket.readyState!==1
   $("turn").hidden=true
@@ -108,11 +108,51 @@ function report(text,final=true){
     if(final)delegation=null
   }
 }
-function phrase(){
-  const s=turn.trim();turn="";clearTimeout(timer)
-  if(!s||!active)return
-  if(s.length>430){cut();status("Richiesta troppo lunga. Ripeti in modo più breve.");return}
-  tx("goal",{text:s,spoken:true})
+class LiveTurn {
+  constructor(handlers) {
+    this.h=handlers
+    this.seen=new Set()
+    this.reset()
+  }
+  reset() {
+    clearTimeout(this.timer)
+    this.text=""
+    this.id=null
+    this.timer=null
+    this.quiet=false
+  }
+  delta(delta) {
+    if(typeof delta!=="string"||!delta)return
+    if(this.quiet)this.reset()
+    if(!this.text)this.h.interrupt()
+    this.text+=delta
+    if(this.text.length>430){this.reset();this.h.tooLong();return}
+    this.quiet=false
+    this.h.partial(this.text)
+    clearTimeout(this.timer)
+    this.timer=setTimeout(()=>{this.quiet=true;this.flush()},920)
+  }
+  delegate(id) {
+    if(typeof id!=="string"||!id||id.length>200||this.seen.has(id))return
+    this.seen.add(id)
+    this.h.ack(id)
+    if(this.id&&this.id!==id){this.reset();this.h.interrupt();return}
+    this.id=id
+    if(this.quiet)this.flush()
+    else if(!this.text)this.timer=setTimeout(()=>this.reset(),2400)
+  }
+  flush() {
+    if(!this.id){
+      // La voce può conversare senza delegare. Dopo una breve attesa
+      // il testo scade invece di diventare un comando sul computer.
+      clearTimeout(this.timer)
+      this.timer=setTimeout(()=>this.reset(),1200)
+      return
+    }
+    const s=this.text.trim(),id=this.id
+    this.reset()
+    if(s)this.h.execute(s,id)
+  }
 }
 async function live(id){
   const stream=await navigator.mediaDevices.getUserMedia({video:false,audio:{echoCancellation:true,noiseSuppression:true,autoGainControl:true}})
@@ -126,22 +166,25 @@ async function live(id){
   link.ontrack=({track})=>{if(id===epoch){audio.srcObject=new MediaStream([track]);audio.play().catch(fail)}}
   const dc=channel=link.createDataChannel("oai-events")
   dc.onclose=fail
+  let started=false
+  const streamTurn=liveTurn=new LiveTurn({
+    interrupt(){delegation=null;hideApproval();tx("interrupt");$("partial").textContent=""},
+    partial(text){$("partial").textContent=text;tx("part",{text})},
+    tooLong(){shutdown("Frase troppo lunga. Ripeti in modo più breve.")},
+    ack(key){dc.send(JSON.stringify({type:"session.thinking.append",event_id:crypto.randomUUID(),delegation_id:key,content:""}))},
+    execute(text,key){if(active&&id===epoch){delegation=key;tx("goal",{text,spoken:true})}}
+  })
   dc.onmessage=({data})=>{
     if(epoch!==id)return
     let d
     try{d=JSON.parse(data)}catch{return}
+    if(!d||typeof d.type!=="string")return
     if(d.type==="session.started"){
-      $("audio").textContent="Microfono e voce OpenAI attivi"
-    }else if(d.type==="session.input_transcript.delta"&&typeof d.delta==="string"){
-      if(!turn)cut()
-      turn+=d.delta
-      $("partial").textContent=turn.slice(-430)
-      tx("part",{text:turn.slice(0,430)})
-      clearTimeout(timer);timer=setTimeout(phrase,920)
-    }else if(d.type==="session.delegation.created"&&d.delegation?.target==="client"){
-      if(typeof d.delegation.id!=="string"||!d.delegation.id)return
-      delegation=d.delegation.id
-      dc.send(JSON.stringify({type:"session.thinking.append",event_id:crypto.randomUUID(),delegation_id:delegation,content:""}))
+      started=true;$("audio").textContent="Microfono e voce OpenAI attivi"
+    }else if(started&&d.type==="session.input_transcript.delta"){
+      streamTurn.delta(d.delta)
+    }else if(started&&d.type==="session.delegation.created"&&d.delegation?.target==="client"){
+      streamTurn.delegate(d.delegation.id)
     }else if(["error","session.error","session.closed"].includes(d.type))fail()
   }
   expires=setTimeout(()=>{if(epoch===id)shutdown("Raggiunto il limite di cinque minuti di voce.")},300000)

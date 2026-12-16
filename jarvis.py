@@ -86,6 +86,7 @@ class Session:
 
     async def stop(self):
         self.agent.drive=self.early.drive=False
+        self.early.model=None
         self.rev+=1
         self.pause()
         self.history.clear()
@@ -112,7 +113,8 @@ class Session:
         provider=Modello.da_ambiente(mode,consenso=cloud,nome=None if cloud else d.get('model') or None)
         self.cloud_voice=cloud and d.get('voice') is True
         self.early.drive=self.agent.drive=d.get('drive') is True
-        self.early_enabled=d.get('early') is True
+        self.early_enabled=d.get('early') is True and d.get('voice') is True
+        self.early.model=None if cloud else provider
         await self.plan.switch(provider,images=not cloud or d.get('images') is True)
         await provider.open()
         self.configured=True
@@ -136,7 +138,7 @@ class Session:
             await self.emit('reset','Ti ascolto.')
         elif k=='parziale':
             if STOP.fullmatch(msg.strip()):self.pause();self.stop_part=True
-            elif self.early_enabled:self.early.part(msg)
+            elif self.early_enabled and not self.stop_part:self.early.part(msg)
             await self.emit(k,msg)
         elif k=='frase':
             await self.command(msg)
@@ -189,6 +191,7 @@ class Session:
         elif k=='part' and self.cloud_voice:
             if isinstance(d.get('text'),str):await self.on_voice('parziale',d['text'][:430])
         elif k=='interrupt':
+            self.stop_part=False
             self.pause()
             await self.emit('reset','Attività interrotta. Puoi correggere la richiesta.')
         elif k=='goal':

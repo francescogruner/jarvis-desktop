@@ -45,7 +45,7 @@ class Disegno(unittest.IsolatedAsyncioTestCase):
                 return scena()
             self.assertEqual(op,'visual')
             self.assertEqual(params,dict(x=-1300,y=151,win='test',since=3,fingerprint='A'*64))
-            return dict(ok=ok)
+            return ok if isinstance(ok,dict) else dict(ok=ok)
         with patch('clic_visivo.helper',bridge),patch('clic_visivo.attiva',AsyncMock(return_value=3)):
             self.agent.task=asyncio.create_task(clic(self.agent,'Clicca il rettangolo verde',self.w))
             return await self.agent.task
@@ -58,6 +58,45 @@ class Disegno(unittest.IsolatedAsyncioTestCase):
     async def test_immagine_cambiata_nessun_retry(self):
         with self.assertRaises(Interrotto):await self.prova(False)
         self.assertEqual(self.ops,['snapshot','visual'])
+
+    async def test_hover_bloccato_non_fa_retry(self):
+        for reason,msg in (("hover","passaggio del mouse"),("unverified","non lo ripeterò")):
+            self.ops.clear()
+            self.events.clear()
+            with self.assertRaisesRegex(Interrotto,msg):
+                await self.prova(dict(ok=False,reason=reason))
+            self.assertEqual(self.ops,['snapshot','visual'])
+
+    async def test_interruzione_durante_il_movimento(self):
+        for come in ('stop','revoca','modello'):
+            self.events.clear()
+            avvio=asyncio.Event()
+            fermato=asyncio.Event()
+            async def bridge(op,only,**params):
+                if op=='snapshot':
+                    return scena()
+                self.assertEqual(op,'visual')
+                avvio.set()
+                try:
+                    await asyncio.sleep(4)
+                    self.fail("Il movimento non è stato interrotto")
+                finally:
+                    fermato.set()
+
+            self.agent.drive=True
+            with patch('clic_visivo.helper',bridge),patch('clic_visivo.attiva',AsyncMock(return_value=3)):
+                task=asyncio.create_task(clic(self.agent,'Clicca il rettangolo verde',self.w))
+                self.agent.task=task
+                await asyncio.wait_for(avvio.wait(),1)
+                if come=='stop':
+                    self.agent.stop()
+                elif come=='revoca':
+                    self.agent.drive=False
+                else:
+                    self.agent.m.gen+=1
+                with self.assertRaises(asyncio.CancelledError if come=='stop' else Interrotto):
+                    await asyncio.wait_for(task,1)
+                self.assertTrue(fermato.is_set())
 
     async def test_revoca_durante_modello(self):
         async def cambia(*args):

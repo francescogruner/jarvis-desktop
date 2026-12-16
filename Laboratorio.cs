@@ -39,12 +39,19 @@ class LabForm {
  [System.Runtime.InteropServices.DllImport("user32.dll")] static extern bool SetProcessDpiAwarenessContext(IntPtr context);
  // L'unico pulsante UIA serve per dare il primo piano alla prova.
  // Il rettangolo centrale non ha un HWND né un'azione accessibile.
- static void VisualLab(){
+ static void VisualLab(bool nearCursor){
   try{SetProcessDpiAwarenessContext(new IntPtr(-4));}catch(EntryPointNotFoundException){}
   var f=new Form{Text="Laboratorio visivo Jarvis "+Process.GetCurrentProcess().Id,
    ClientSize=new Size(520,300),StartPosition=FormStartPosition.CenterScreen,
    FormBorderStyle=FormBorderStyle.FixedToolWindow,AutoScaleMode=AutoScaleMode.None,
    ShowInTaskbar=false,TopMost=true};
+  if(nearCursor){
+   var p=Cursor.Position;
+   var area=Screen.FromPoint(p).WorkingArea;
+   f.StartPosition=FormStartPosition.Manual;
+   f.Location=new Point(Math.Max(area.Left,Math.Min(p.X-f.Width/2,area.Right-f.Width)),
+                        Math.Max(area.Top,Math.Min(p.Y-f.Height/2,area.Bottom-f.Height)));
+  }
   var activate=new Button{Text="Attiva",AccessibleName="Attiva",TabStop=false,
    Left=16,Top=12,Width=96,Height=32,FlatStyle=FlatStyle.Flat};
   activate.FlatAppearance.MouseOverBackColor=activate.BackColor;
@@ -76,7 +83,9 @@ class LabForm {
   Application.Run(f);
  }
  [STAThread] static void Main(string[] args){
-  if(args.Length==1&&args[0]=="--visual-lab"){VisualLab();return;}
+  if(args.Length==1&&(args[0]=="--visual-lab"||args[0]=="--visual-pointer")){
+   VisualLab(args[0]=="--visual-pointer");return;
+  }
   if(args.Length==1&&args[0]=="--drive-lab"){PhysicalLab();return;}
   var f=new Inerte{Text="Laboratorio Jarvis "+Process.GetCurrentProcess().Id,TopMost=false,ShowInTaskbar=false,Location=new Point(20,30),StartPosition=FormStartPosition.Manual,Opacity=0.01,Width=320,Height=210};
   var b=new Button{Text="Verde",AccessibleName="Verde",Left=10,Top=15,Width=100};

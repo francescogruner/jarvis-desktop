@@ -14,6 +14,41 @@ class Haru(Duplex):
         super().__init__(emit)
         self.python=python
         self.model=model
+        self._sopra=0
+        self._coda=0
+        self._guadagno=1.0
+
+    def stop(self):
+        self._sopra=self._coda=0
+        self._guadagno=1.0
+        return super().stop()
+
+    def input(self,pcm):
+        super().input(pcm)
+        if not self.ready or not self.responding or self.blocked:
+            self._sopra=self._coda=0
+            return
+        if len(pcm) not in (640,1280):return
+        # Quattro blocchi di parlato sovrapposto attenuano solo l'audio generato.
+        # È Vosk a decidere se interrompere. Un rumore non annulla un lavoro.
+        for i in range(0,len(pcm),640):
+            power=sum(v*v for v in array('h',pcm[i:i+640]))
+            self._sopra=self._sopra+1 if power>=320*700**2 else 0
+            self._coda=16 if self._sopra>=4 else max(0,self._coda-1)
+
+    def _uscita(self,pcm):
+        target=0.125 if self._coda else 1.0
+        old=self._guadagno
+        if old==target==1.0:return pcm
+        # Transizione di 5 ms a 24 kHz. Nessun accesso al volume del PC.
+        samples=array('h',pcm)
+        for i in range(120):
+            samples[i]=round(samples[i]*(old+(target-old)*(i+1)/120))
+        if target!=1.0:
+            for i in range(120,len(samples)):
+                samples[i]=samples[i]>>3
+        self._guadagno=target
+        return samples.tobytes()
 
     async def _run(self,epoch,queue):
         proc=sender=None
@@ -46,12 +81,14 @@ class Haru(Duplex):
                     quiet+=1
                     if quiet>=2:
                         self.responding=self.blocked=False
+                        self._sopra=self._coda=0
+                        self._guadagno=1.0
                         continue
                 else:
                     quiet=0
                     self.responding=True
                 if not self.blocked:
-                    await self.emit('pcmLocale','',b=base64.b64encode(pcm).decode('ascii'))
+                    await self.emit('pcmLocale','',b=base64.b64encode(self._uscita(pcm)).decode('ascii'))
         except (A.IncompleteReadError, A.TimeoutError, OSError, ValueError):
             pass
         finally:

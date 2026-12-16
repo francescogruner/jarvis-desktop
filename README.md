@@ -74,7 +74,7 @@ $env:JARVIS_HARU_MODEL = (Resolve-Path .\modelli\Haru-4B).Path
 .\.venv\Scripts\python.exe jarvis.py
 ~~~
 
-Verifica che ci sia memoria libera anche per il modello delle azioni. Haru da solo ha usato circa 10 GiB di memoria allocata da PyTorch sul PC di prova. Attendi **Haru 4B pronto** prima di parlare. Audio in ingresso e uscita viaggiano tra processi locali senza aprire un nuovo server. Il modello riceve blocchi da 133 ms e la sessione dura al massimo circa 15 minuti. Stop chiude anche il processo GPU. Puoi impostare __JARVIS_HARU_GUIDA__ sul percorso di una breve registrazione vocale che hai il diritto di usare. Nessun campione è incluso.
+Verifica che ci sia memoria libera anche per il modello delle azioni. Haru da solo ha usato circa 10 GiB di memoria allocata da PyTorch sul PC di prova. Attendi **Haru 4B pronto** prima di parlare. Audio in ingresso e uscita viaggiano tra processi locali senza aprire un nuovo server. Il modello riceve blocchi da 133 ms e la sessione dura al massimo circa 15 minuti. Quando riprendi a parlare, il volume della risposta in corso si riduce prima del riconoscimento completo. Il riconoscimento di una correzione interrompe anche la coda audio precedente. Stop chiude anche il processo GPU. Puoi impostare __JARVIS_HARU_GUIDA__ sul percorso di una breve registrazione vocale che hai il diritto di usare. Nessun campione è incluso.
 
 **Server vocale locale** richiede un servizio compatibile già attivo.
 
@@ -94,6 +94,7 @@ Imposta `JARVIS_OPENAI_API_KEY` o `OPENAI_API_KEY` nell’ambiente del processo,
 
 - Il pianificatore usa [Responses](https://developers.openai.com/api/docs/guides/images-vision) con `store=false`. Puoi cambiare `gpt-4.1-mini` con `JARVIS_OPENAI_MODEL`. Il modello deve accettare il formato JSON richiesto e, se abilitate, le immagini.
 - La voce opzionale usa [GPT-Live 1.1](https://developers.openai.com/api/docs/models/gpt-live-1.1) via WebRTC per un massimo di cinque minuti nella sessione. Le immagini seguono il canale del pianificatore e richiedono il consenso dedicato. Il riconoscimento di una pausa può separare una frase in due.
+- Con GPT-Live una frase diventa un obiettivo per l’agente solo quando arriva la delega al client. La sola trascrizione può aggiornare l’anteprima se hai attivato i movimenti anticipati. Stop e cambio di sessione scartano il lavoro sospeso.
 - L’integrazione vocale cloud è sperimentale. Le verifiche di protocollo con servizi simulati non dimostrano la riuscita di una conversazione reale.
 
 ## Come decide e cosa può vedere
@@ -108,7 +109,7 @@ Il perimetro dei comandi Windows è indipendente dalla superficie video. Il mode
 
 Per impostazione predefinita Jarvis usa i comandi accessibili delle applicazioni. Attiva **Usa mouse e tastiera reali** prima della sessione per vedere il puntatore raggiungere il bersaglio. Dopo la conferma il ponte Windows può fare clic, girare la rotellina o digitare testo Unicode in un campo vuoto verificato. L’opzione usa SendInput e lascia liberi gli appunti. Se riprendi il mouse o cambia il bersaglio, il gesto si interrompe. Un clic già inviato o parte del testo possono restare nell’app. Jarvis evita di ripetere automaticamente il gesto con un altro metodo.
 
-Con **Anticipa i movimenti mentre parlo**, dopo due riconoscimenti coerenti Jarvis può portare avanti una finestra già aperta. Con il mouse reale attivo può anche leggere localmente i nomi dei controlli della finestra in primo piano e raggiungere un pulsante univoco mentre finisci di parlare. La finestra o il puntatore possono cambiare prima della tua correzione. Il clic, la digitazione, lo scorrimento e la lettura della finestra da parte del modello attendono l’approvazione.
+Con **Anticipa i movimenti mentre parlo**, dopo due riconoscimenti coerenti Jarvis può portare avanti una finestra già aperta. Con il mouse reale attivo può anche leggere localmente i nomi dei controlli della finestra in primo piano e raggiungere un pulsante univoco mentre finisci di parlare. Per esempio, «Porta davanti Word e poi premi Inserisci» può preparare entrambi i movimenti in sequenza se la finestra è aperta e il controllo è univoco. Per le frasi libere il modello locale può indicare il nome esatto già pronunciato. Il classificatore anticipato non riceve elenco delle finestre o immagini. La finestra o il puntatore possono cambiare prima della tua correzione. Il clic, la digitazione, lo scorrimento e la lettura della finestra da parte del modello attendono l’approvazione.
 
 Funziona tra applicazioni diverse, entro i limiti dei controlli identificabili. Finestre elevate, password, terminali e scorciatoie arbitrarie sono esclusi. Non affidare all’agente dati sensibili o operazioni irreversibili. Le protezioni e le verifiche automatiche possono sbagliare.
 
@@ -127,6 +128,7 @@ Un oggetto disegnato può essere ambiguo. Non approvare azioni delicate. Animazi
 ```powershell
 .\.venv\Scripts\python.exe -B -m unittest discover
 node --test test_voce_portatile.cjs
+node test_live.cjs
 ```
 
 Node.js serve solo per i test JavaScript. Per verificare anche un comando reale in una finestra di laboratorio, esegui i due comandi seguenti. La prova usa un pianificatore simulato, limita le operazioni al processo appena creato e controlla che il pulsante cambi da Verde a Blu.

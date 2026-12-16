@@ -56,6 +56,26 @@ def carta():
         situation="A casual voice chat in Italian about everyday things. Speak in Italian.")
     return render_card(card,card_templates()['templates']['en'])
 
+def ingressi(pipe):
+    """Blocchi da 133⅓ ms. Conserva la fase del filtro 3:2 tra un blocco e il successivo."""
+    # Mantieni 32 campioni originali su ciascun lato del filtro.
+    # I passi di lettura devono essere pari per ancorare la fase di resample_poly.
+    buf = bytes(64)
+    fase = 0
+    while True:
+        b = pipe.read(640)
+        if len(b) != 640:
+            return
+        buf += b
+        while len(buf) >= 4400:
+            samples = np.frombuffer(buf, dtype='<i2').astype('float32') / 32768
+            audio = resample_poly(samples, 3, 2)
+            yield audio[48+fase:3248+fase]
+            # Ogni coppia di campioni a 16 kHz produce 3 campioni a 24 kHz.
+            coppie, fase = divmod(3200 + fase, 3)
+            buf = buf[4*coppie:]
+
+
 def avvia(folder,output):
     if not torch.cuda.is_available():
         raise ValueError('Haru richiede una GPU CUDA.')
@@ -73,26 +93,14 @@ def avvia(folder,output):
         session.step(np.zeros(3200,dtype=np.float32))
     output.write(b'HARU1')
     output.flush()
-    # Da 16 a 24 kHz. Margine per il filtro ai bordi dei blocchi.
-    buf=bytes(64)
-    while True:
-        b=sys.stdin.buffer.read(640)
-        if len(b)!=640:return
-        buf+=b
-        while len(buf)>=4400:
-            samples=np.frombuffer(buf,dtype='<i2').astype('float32')/32768
-            audio=resample_poly(samples,3,2)
-            step=session.step(audio[48:3248])
-            # 3 blocchi di 3200 campioni a 24 kHz corrispondono a 6400 a 16 kHz.
-            pos=avanza[step.index%3]
-            buf=buf[pos*2:]
-            pcm=(np.clip(step.audio,-1,1)*32767).astype('<i2').tobytes()
-            if len(pcm)!=6400:raise ValueError()
-            output.write(pcm)
-            output.flush()
-            if step.done:return
+    for audio in ingressi(sys.stdin.buffer):
+        step=session.step(audio)
+        pcm=(np.clip(step.audio,-1,1)*32767).astype('<i2').tobytes()
+        if len(pcm)!=6400:raise ValueError()
+        output.write(pcm)
+        output.flush()
+        if step.done:return
 
-avanza=(2133,2134,2133)
 if __name__=='__main__':
     output=sys.stdout.buffer
     sys.stdout=sys.stderr
