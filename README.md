@@ -6,6 +6,10 @@ Assistente sperimentale per Windows. Scrivi o detta un obiettivo in italiano, se
 
 *Jarvis Desktop in Edge con Gemma 3 12B disponibile sul PC. Le opzioni mostrate sono state selezionate per la prova.*
 
+## Motore C sperimentale
+
+[Inferenza locale, cache e prove su Windows e AMD](inference/README.md). Il componente è separato dall’app e può essere provato con modelli GGUF ChatML compatibili.
+
 ## Prima prova
 
 Scegli **Locale**, seleziona un modello in esecuzione sul PC e premi **Avvia sessione**. Puoi iniziare con la tastiera.
@@ -99,7 +103,7 @@ Imposta `JARVIS_OPENAI_API_KEY` o `OPENAI_API_KEY` nell’ambiente del processo,
 
 ## Come decide e cosa può vedere
 
-Il modello sceglie un passo tra le app individuate e i controlli esposti da Windows UI Automation. Il ponte controlla di nuovo il bersaglio prima di agire. Dopo un gesto, Jarvis rilegge la finestra e cerca un riscontro. Il ciclo ha un limite di 12 passaggi. Se l’app disegna da sola i propri controlli, può mancare un bersaglio affidabile. Per questi casi è disponibile il clic visivo con conferma. Non esegue script generati dal modello.
+Il modello sceglie un passo tra le app individuate e i controlli esposti da Windows UI Automation. Il ponte controlla di nuovo il bersaglio prima di agire. Dopo un gesto, Jarvis rilegge la finestra e cerca un riscontro. Il ciclo ha un limite di 12 passaggi. Se l’app disegna da sola i propri controlli, può mancare un bersaglio affidabile. Per questi casi sono disponibili il clic visivo con conferma e il clic rapido per la navigazione descritta sotto. Non esegue script generati dal modello.
 
 **Condividi schermo** acquisisce la superficie scelta dal selettore del browser. Per seguire più app scegli lo schermo intero. Il client campiona fino a quattro volte al secondo e conserva fino a tre fotogrammi in memoria. Nell’analisi visiva usa al massimo due immagini recenti per decisione. Un’immagine scaduta viene esclusa. La condivisione può rivelare dati privati anche nelle notifiche. Chiudi i contenuti riservati prima di iniziare.
 
@@ -112,6 +116,20 @@ Per impostazione predefinita Jarvis usa i comandi accessibili delle applicazioni
 Con **Anticipa i movimenti mentre parlo**, dopo due riconoscimenti coerenti Jarvis può portare avanti una finestra già aperta. Con il mouse reale attivo può anche leggere localmente i nomi dei controlli della finestra in primo piano e raggiungere un pulsante univoco mentre finisci di parlare. Per esempio, «Porta davanti Word e poi premi Inserisci» può preparare entrambi i movimenti in sequenza se la finestra è aperta e il controllo è univoco. Per le frasi libere il modello locale può indicare il nome esatto già pronunciato. Il classificatore anticipato non riceve elenco delle finestre o immagini. La finestra o il puntatore possono cambiare prima della tua correzione. Il clic, la digitazione, lo scorrimento e la lettura della finestra da parte del modello attendono l’approvazione.
 
 Funziona tra applicazioni diverse, entro i limiti dei controlli identificabili. Finestre elevate, password, terminali e scorciatoie arbitrarie sono esclusi. Non affidare all’agente dati sensibili o operazioni irreversibili. Le protezioni e le verifiche automatiche possono sbagliare.
+
+### Clic rapido con OCR di Windows
+
+È facoltativo. Attiva **Usa mouse e tastiera reali** in modalità locale, lascia selezionato **Clic rapido** e condividi **Schermo intero**. Lo stato passa a «Clic rapido attivo» dopo il primo fotogramma. Puoi disattivarlo anche durante la sessione. Senza il monitor, con il cloud, con una richiesta remota o senza OCR rimane la procedura con conferma.
+
+Per usare l’OCR installa il riconoscimento del testo per la lingua di Windows e i moduli facoltativi nell’ambiente del progetto.
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install winrt-Windows.Media.Ocr winrt-Windows.Graphics.Imaging winrt-Windows.Storage.Streams winrt-Windows.Foundation winrt-Windows.Foundation.Collections
+```
+
+Chiedi per esempio «Premi Pagina successiva», «Clicca su Zoom +» o «Premi Riproduci». Il nome deve corrispondere al testo del pulsante disegnato nella barra di un lettore compatibile in primo piano. Devono essere leggibili anche i comandi vicini e lo stato della pagina, la percentuale o i tempi di riproduzione. Icone prive di etichetta, browser, editor, finestre in movimento e comandi senza un riscontro chiaro restano esclusi.
+
+Due letture OCR locali dello stesso bersaglio su immagini stabili sostituiscono le coordinate del modello. Il ponte ricontrolla il punto prima di un singolo clic e cerca il nuovo stato dopo il gesto. Intervieni con mouse, tastiera o Stop per fermarlo. Se manca un riscontro, controlla il risultato nell’app. Jarvis non ripete il clic.
 
 ### Clic su un oggetto disegnato
 

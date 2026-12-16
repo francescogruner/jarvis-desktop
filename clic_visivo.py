@@ -71,14 +71,16 @@ def verifica(a,goal,piano,rev):
     if a.m is not piano or rev!=piano.gen or not possibile(a,goal):
         raise Interrotto('Sessione o consenso cambiati. Ho interrotto il controllo del mouse.')
 
-async def ponte(a,goal,piano,rev,op,**args):
+async def ponte(a,goal,piano,rev,op,*,controlla=None,**args):
     """Stop e revoca interrompono anche il processo del gesto già in corso."""
     verifica(a,goal,piano,rev)
+    if controlla:controlla()
     task=asyncio.create_task(helper(op,a.only,**args))
     try:
         while not task.done():
             await asyncio.wait((task,),timeout=.025)
             verifica(a,goal,piano,rev)
+            if controlla:controlla()
         return task.result()
     finally:
         if not task.done():
@@ -92,6 +94,116 @@ MOTIVI={
     'interrupted':'Il mouse o la finestra attiva sono cambiati. Ho interrotto il movimento.',
     'unverified':'Non posso verificare se Windows ha ricevuto il clic. Controlla il risultato, non lo ripeterò.',
 }
+
+async def rapido(a,goal):
+    """Un gesto locale su richiesta esplicita. None delega al percorso con conferma."""
+    from PIL import ImageOps
+    from navigazione_visiva import intento, ammessa, parole, trova, condiviso
+    intent = intento(goal)
+    if not intent or not possibile(a,goal):
+        return None
+    piano = a.m
+    rev = piano.gen
+    occhi = getattr(piano,'occhi',None)
+    generation = getattr(occhi,'generation',None)
+
+    def autorizzato():
+        return (a.rapido is True and a.drive is True and not getattr(a,'ponte',False)
+                and not piano.cloud and not getattr(piano.alt or piano.local,'cloud',False)
+                and generation is not None and piano.occhi is occhi
+                and occhi.active is True and occhi.generation == generation)
+
+    if not autorizzato():
+        return None
+    tick = _ultimo_input()
+    if tick is None:
+        return None
+
+    def controllo():
+        verifica(a,goal,piano,rev)
+        if not autorizzato():
+            raise Interrotto('La sessione visiva o il consenso al clic rapido sono cambiati.')
+
+    def prima():
+        controllo()
+        if tick != _ultimo_input():
+            raise Interrotto('Hai ripreso il controllo del PC. Ho annullato il clic.')
+
+    async def leggi(im, *, secondo=False, dopo=False):
+        frame = ImageOps.autocontrast(im.convert('L')).convert('RGB') if secondo else im
+        try:
+            tokens = await asyncio.wait_for(parole(frame),3)
+        except Exception:
+            # OCR facoltativo assente o non disponibile nella lingua del sistema.
+            return None
+        return trova(im,tokens,intent,VIETATO,RISCHIO,dopo=dopo)
+
+    prima()
+    finestre = [w for w in await a._finestre() if w.get('focus') is True]
+    prima()
+    if len(finestre)!=1:
+        return None
+    w = finestre[0]
+    if (not ammessa(w['app'],w['title'],intent)
+            or RISCHIO.search(w['title']) or VIETATO.search(w['title'])):
+        return None
+
+    async def davanti():
+        attuale = await a._stessa(w)
+        controllo()
+        if any(attuale.get(k)!=w.get(k) for k in ('key','instance','app','title','focus')):
+            raise Interrotto('La finestra attiva è cambiata. Ho interrotto il controllo.')
+
+    async def leggi_pc(op, **args):
+        return await ponte(a,goal,piano,rev,op,win=w['key'],controlla=prima,**args)
+
+    snap = await leggi_pc('snapshot',since=tick)
+    im = apri(snap)
+    target = await leggi(im)
+    prima()
+    if not target or not condiviso(occhi,snap,im,target):
+        return None
+    x = snap['left']+target.x*snap['clientWidth']//im.width
+    y = snap['top']+target.y*snap['clientHeight']//im.height
+    # Se Windows espone un vero controllo torniamo alla verifica semantica.
+    scan = await leggi_pc('scan')
+    if 'items' not in scan or any(
+        abs(x-i['x'])*2 <= i['width']+8 and abs(y-i['y'])*2 <= i['height']+8
+        for i in scan['items']
+    ):
+        return None
+    await asyncio.sleep(.10)
+    await davanti()
+    snap2 = await leggi_pc('snapshot',since=tick)
+    if any(snap[k]!=snap2[k] for k in ('fingerprint','left','top','clientWidth','clientHeight','width','height')):
+        raise Interrotto('La finestra è cambiata durante la verifica. Nessun clic.')
+    target2 = await leggi(apri(snap2),secondo=True)
+    prima()
+    if not target.coerente(target2) or not condiviso(occhi,snap,im,target):
+        return None
+    await davanti()
+    prima()
+    # Da ora in poi nessun ritorno al pianificatore, neanche se il gesto fallisce.
+    # Il ponte nativo distingue il movimento di Jarvis dall'input della persona
+    # e verifica ancora immagine, primo piano e bersaglio prima del clic.
+    res = await ponte(a,goal,piano,rev,'visual',win=w['key'],x=x,y=y,
+                      since=tick,fingerprint=snap['fingerprint'],controlla=controllo)
+    if not res.get('ok'):
+        raise Interrotto(MOTIVI.get(res.get('reason'),'Non posso confermare il clic. Non riproverò.'))
+    await asyncio.sleep(.30)
+    await davanti()
+    post = await ponte(a,goal,piano,rev,'snapshot',win=w['key'],controlla=controllo)
+    if post.get('ok') and post.get('fingerprint')!=snap['fingerprint']:
+        stato = await leggi(apri(post),dopo=True)
+        controllo()
+        if target.verificato(stato):
+            if stato.kind=='pagina':
+                return f'Pagina {stato.value} di {stato.total}.'
+            if stato.kind=='zoom':
+                return f'Zoom al {stato.value}%.'
+            return 'In pausa.' if target.label in ('pausa','pause') else 'Riproduzione avviata.'
+    return 'Ho fatto un clic. Non posso verificarne l’effetto e non lo ripeterò.'
+
 
 async def clic(a,goal,w):
     if not possibile(a,goal) or RISCHIO.search(w['title']) or VIETATO.search(w['title']):

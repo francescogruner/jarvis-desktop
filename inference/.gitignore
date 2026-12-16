@@ -1,0 +1,7 @@
+/engine
+/resident
+*.gguf
+*.partial
+/build/
+*.o
+*.so*

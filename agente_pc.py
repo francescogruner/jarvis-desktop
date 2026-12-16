@@ -187,6 +187,7 @@ class Agente:
         self.visual = visual
         self.preview = preview
         self.drive = False
+        self.rapido = False
         self.hide_preview = None
         self.m = m
         self.emit = emit
@@ -530,6 +531,11 @@ Se non è finito usa {"azione":"continua"}. Per chiedere aiuto usa {"azione":"ch
         return _pulito(text,1250)
 
     async def _ciclo(self, goal):
+        if self.rapido and self.drive and not getattr(self,'ponte',False):
+            from clic_visivo import rapido
+            esito = await rapido(self,goal)
+            if esito is not None:
+                return esito
         # only vincola tutte le operazioni al processo di un singolo laboratorio.
         apps = () if self.only else await catalogo.applicazioni()
         windows = await self._finestre()

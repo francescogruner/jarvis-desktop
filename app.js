@@ -14,7 +14,21 @@ function hideApproval(){
   approval=null;$("decision").hidden=true;$("action").textContent=""
 }
 $("duplex").onchange=()=>{$("nativeRow").hidden=$("duplexNote").hidden=!$("duplex").checked}
+function statoRapido(){
+  const locale=!cloud()&&$("drive").checked
+  $("rapido").disabled=cloud()
+  $("rapidoArea").hidden=!locale
+  $("rapidoLive").checked=$("rapido").checked
+  $("statoRapido").textContent=locale&&$("rapido").checked?"Condividi Schermo intero per attivare il clic rapido.":"Clic rapido spento."
+}
+$("drive").onchange=$("rapido").onchange=statoRapido
+$("rapidoLive").onchange=()=>{
+  $("rapido").checked=$("rapidoLive").checked
+  statoRapido()
+  if(active)tx("rapidoPC",{on:!cloud()&&$("drive").checked&&$("rapido").checked})
+}
 function promptMode(){
+  statoRapido()
   $("consents").hidden=!cloud();$("modelRow").hidden=cloud()
   $("engine").textContent=cloud()?"API OpenAI a pagamento. Servono la chiave nel processo locale e l’accesso ai modelli scelti. La voce usa GPT-Live per un massimo di 5 minuti per sessione.":"Usa un modello sul PC tramite Ollama o LM Studio. Per parlare serve anche Vosk."
   $("voiceLabel").textContent=cloud()?"Invia il microfono a GPT-Live e attiva la voce a pagamento":"Usa la voce italiana offline"
@@ -30,7 +44,7 @@ $("choices").onchange=()=>{
 }
 $("voice").onchange=promptMode
 function endScreen(){
-  shareEpoch++;clearInterval(interval)
+  shareEpoch++;clearInterval(interval);statoRapido()
   if(video?.srcObject)video.srcObject.getTracks().forEach(t=>t.stop())
   if(video)video.srcObject=null
   video=prior=null;pending=false;count=0
@@ -70,11 +84,13 @@ $("screen").onclick=async()=>{
     video=document.createElement("video");video.muted=true;video.srcObject=stream
     const track=stream.getVideoTracks()[0]
     track.onended=()=>{if(serial===shareEpoch){endScreen();hideApproval()}}
+    track.onmute=()=>{if(serial===shareEpoch){endScreen();hideApproval();status('Condivisione sospesa. Per riprendere scegli di nuovo il monitor.')}}
     await video.play()
     if(serial!==shareEpoch||!active)return
     $("screen").textContent="Interrompi schermo"
     $("signals").textContent="Schermo attivo"
-    tx("video",{on:true});interval=setInterval(frame,250);frame()
+    const desktop=track.getSettings?.().displaySurface==="monitor"&&track.readyState==="live"&&track.enabled&&!track.muted
+    tx("video",{on:true,desktop,rapido:!cloud()&&$("drive").checked&&$("rapido").checked});interval=setInterval(frame,250);frame()
   }catch{
     stream?.getTracks().forEach(t=>t.stop())
     if(serial===shareEpoch){endScreen();status("Schermo non condiviso.")}
@@ -255,11 +271,15 @@ socket.onmessage=({data})=>{
     if($("work").hidden)return
     active=true
     $("badge").textContent=(cloud()?"OpenAI · ":"Locale · ")+msg+($("drive").checked?" · Mouse":"")
-    status("Scrivi un obiettivo. Prima di ogni gesto vedrai una proposta.")
+    statoRapido();status("Scrivi un obiettivo. Condividi il monitor per usare la navigazione rapida in locale.")
     if(cloud()&&$("voice").checked)live(epoch).catch(()=>shutdown("Avvio voce non riuscito."))
     $("goal").focus();return
   }
   if(!active)return
+  if(k==="rapidoPC"){
+    if(video&&$("rapidoLive").checked&&!cloud()&&$("drive").checked)$("statoRapido").textContent=msg
+    return
+  }
   if(k==="hotkey"){$("keyboard").textContent=msg;return}
   if(k==="emergency"){shutdown(msg);return}
   if(k==="answer"){pc?.setRemoteDescription({type:"answer",sdp:d.sdp}).catch(()=>shutdown("Voce non disponibile."));return}

@@ -57,6 +57,8 @@ class Session:
         self.early=Anticipo(self.emit,only)
         self.agent=Agente(self.plan,self.emit,only=only,visual=self.plan.visual,preview=self.pointer.preview)
         self.agent.hide_preview=self.pointer.hide
+        from navigazione_visiva import PermessoRapido
+        self.rapido=PermessoRapido(self.agent,self.emit,lambda: self.configured and not self.cloud_voice and self.plan.images)
         self.history=Contesto()
         self.ascolto=Ascolto(self.emit,self.command,self.pause,self.partial)
         self.voice=self.ascolto.voice
@@ -85,6 +87,7 @@ class Session:
         self.work=None
 
     async def stop(self):
+        self.rapido.reset()
         self.agent.drive=self.early.drive=False
         self.early.model=None
         self.rev+=1
@@ -180,11 +183,15 @@ class Session:
                 await self.emit('fatal','Configurazione non valida. Controlla il modello e le sue impostazioni.')
             return
         if not self.configured:return
-        if k=='video':
+        if k=='rapidoPC':
+            await self.rapido.aggiorna(d.get('on') is True and self.agent.drive)
+        elif k=='video':
+            self.rapido.reset()
             if self.occhi.active:self.pause()
             on=d.get('on') is True
             if on and not self.plan.images:return await self.emit('errorePC','Consenso immagini assente.')
             self.occhi.reset(on)
+            if on:await self.rapido.aggiorna(d.get('rapido') is True and self.agent.drive,monitor=d.get('desktop') is True)
         elif k=='sdp' and self.cloud_voice and not self.init:
             self.init=A.create_task(self.signal(d['sdp'],self.rev))
         elif k=='tts' and self.local_voice:self.voice.speaking(d.get('on') is True)
@@ -211,7 +218,8 @@ class Session:
         if buf[0]==1 and self.local_voice and len(buf)==641:
             await self.ascolto.pcm(buf[1:])
         if buf[0] in (3,4) and self.occhi.active and self.plan.images:
-            self.occhi.add(buf[1:],buf[0]==3)
+            if self.occhi.add(buf[1:],buf[0]==3) and self.rapido.richiesto:
+                await self.rapido.aggiorna()
             if self.occhi.total%8==1:await self.emit('frame',str(self.occhi.total))
 
 async def serve(port=0):

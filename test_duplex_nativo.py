@@ -91,6 +91,42 @@ class TestInterruzione(unittest.IsolatedAsyncioTestCase):
         self.pause.assert_not_called()
         self.pc.assert_not_called()
 
+    async def test_comando_pc_senza_annunci_spontanei_e_nuovo_turno(self):
+        modello = Mock(cloud=False)
+        modello.call = AsyncMock(return_value='{"tipo":"pc"}')
+        self.session.modello = modello
+        frase = 'Cerca un documento'
+        await self.session.evento('frase', frase)
+        await self.session.dialogo.task
+        self.pc.assert_awaited_once_with(frase)
+        self.assertIn(('tagliaAudio', {}), self.events)
+        await self.session._audio('pcmLocale', '', b='AAAA')
+        self.assertFalse(self.parlato())
+        await self.session.pcm(bytes(640))
+        self.session.voice.feed.assert_awaited_once_with(bytes(640))
+        await self.session.evento('interrompi')
+        await self.session._audio('pcmLocale', '', b='AAAA')
+        self.assertEqual(self.parlato(), [bytes(3)])
+
+    async def test_stop_confermato_blocca_anche_una_risposta_tardiva(self):
+        await self.session.evento('frase', 'Fermati.')
+        await self.session._audio('pcmLocale', '', b='AAAA')
+        self.assertFalse(self.parlato())
+        await self.session.evento('interrompi')
+        await self.session.evento('parziale', 'aspetta')
+        await self.session.evento('frase', 'aspetta parliamo di musica')
+        await self.session._audio('pcmLocale', '', b='AAAA')
+        self.assertTrue(self.parlato())
+        self.pc.assert_not_called()
+
+    async def test_nuovo_turno_mentre_si_svuota_la_coda_annulla_il_comando(self):
+        async def cambia_turno(k, msg, **kwargs):
+            if k == 'tagliaAudio':
+                await self.session.evento('interrompi')
+        self.session.emit = cambia_turno
+        await self.session._azione_nativa('Cerca un documento')
+        self.pc.assert_not_called()
+
     async def test_prima_frase_non_sopprime_risposta(self):
         await self.session.evento('interrompi')
         self.assertFalse(self.engine.blocked)
