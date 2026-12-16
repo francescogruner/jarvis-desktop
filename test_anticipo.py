@@ -34,6 +34,15 @@ class Parlato(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.ops,['list','list','focus','list','scan','hover'])
         self.assertEqual(self.z.emit.await_count,2)
 
+    async def test_revisione_di_una_congiunzione(self):
+        for suffix in ('', ' ed', ' e dimmi', ' e dimmi quali appuntamenti'):
+            self.z.part('Mostra Esempio e poi premi mostra anteprima'+suffix)
+            if self.z.task:await self.z.task
+        self.assertEqual(self.ops.count('hover'),1)
+        self.assertEqual(self.ops.count('focus'),1)
+        self.z.part('Anzi no')
+        self.assertIsNone(self.z.task)
+
     async def test_linguaggio_libero(self):
         m=self.z.model=SimpleNamespace(cloud=False,call=AsyncMock(return_value='{"finestra":"esempio"}'))
         await self.parziali('Portami ora dentro esempio')

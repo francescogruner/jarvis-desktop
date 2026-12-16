@@ -117,10 +117,13 @@ class Anticipo:
             self.reset()
             return
         s=re.sub(r'^(?:(?:jarvis|giarvis|jervis|computer|pc|windows) )?(?:per favore )?(?:(?:mi )?(?:puoi|potresti|riesci a) )?', '', s)
+        # Un movimento già inviato non si ripete quando il riconoscitore
+        # rivede una parola successiva. Stop resta prioritario anche in volo.
+        if self.done:return
         if self.prev and not (s==self.prev or s.startswith(self.prev+' ')):
             self.reset()
         prev,self.prev=self.prev,s
-        if not prev or self.done:return
+        if not prev:return
         words=[]
         for a,b in zip(prev.split(),s.split()):
             if a!=b:break
