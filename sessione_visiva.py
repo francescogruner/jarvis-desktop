@@ -87,10 +87,12 @@ class Piano:
         return result
 
 class Anticipo:
-    """Durante la frase consenti solo una messa a fuoco reversibile di una finestra già aperta."""
+    """Una frase parziale può solo mettere a fuoco o indicare, mai cliccare o digitare."""
     def __init__(self,emit,only=0):
         self.emit=emit
         self.only=only
+        self.drive=False
+        self.hover=False
         self.task=None
         self.rev=0
         self.prev=''
@@ -100,6 +102,7 @@ class Anticipo:
     def reset(self):
         self.rev+=1
         self.prev=self.done=self.current=''
+        self.hover=False
         if self.task and not self.task.done():self.task.cancel()
         self.task=None
 
@@ -110,9 +113,16 @@ class Anticipo:
             return
         if self.done:return
         m=re.fullmatch(r'(?:(?:jarvis|computer|pc|windows) )?(?:apri|mostra|vai a|passa a|porta davanti) (?:la finestra di )?(.{2,110})',s)
+        hover=False
+        if not m and self.drive:
+            m=re.fullmatch(r'(?:(?:jarvis|computer|pc|windows) )?(?:(?:premi|clicca|tocca|seleziona)(?: su)?|(?:sposta|porta) il (?:mouse|puntatore) su) (?:il |la |sul |sulla )?(?:pulsante |bottone |voce )?(.{2,110})',s)
+            hover=bool(m)
         if not m:
             self.reset()
             return
+        if self.hover!=hover:
+            self.reset()
+            self.hover=hover
         now=m[1]
         prev,self.prev=self.prev,now
         if not prev:return
@@ -120,14 +130,47 @@ class Anticipo:
         for a,b in zip(prev.split(),now.split()):
             if a!=b:break
             common.append(a)
-        if not common:return
+        if not common or (self.current and not (now==self.current or now.startswith(self.current+' '))):
+            self.reset()
+            self.hover=hover
+            self.prev=now
+            return
         phrase=' '.join(common)
         if self.task and not self.task.done():
             if now==self.current or now.startswith(self.current+' '):return
             self.rev+=1
             self.task.cancel()
         self.current=phrase
-        self.task=A.create_task(self.focus(phrase,self.rev))
+        if hover:
+            # La frase può ancora cambiare. Osserva solo il nome dei pulsanti
+            # nella finestra attiva e non inviare la scansione a nessun modello.
+            self.task=A.create_task(self.indica(phrase,self.rev))
+        else:
+            self.task=A.create_task(self.focus(phrase,self.rev))
+
+    async def indica(self,phrase,rev):
+        from agente_pc import _filtra, _finestra_utilizzabile, _ultimo_input, _posizione
+        try:
+            tick=_ultimo_input()
+            if tick is None:return
+            rows=(await helper('list',self.only))['windows']
+            active=[w for w in rows if w.get('focus') and _finestra_utilizzabile(w)]
+            if len(active)!=1 or rev!=self.rev:return
+            win=active[0]['key']
+            items=(await helper('scan',self.only,win=win))['items']
+            matches=[]
+            for item in _filtra(items):
+                name=canon(item['name'])
+                if len(name)<3 or not _posizione(item) or item['kind'] not in ('premi','seleziona','commuta','espandi'):continue
+                if phrase==name or any(phrase.startswith(name+' '+sep+' ') for sep in ('e','poi','nel','nella')):
+                    matches.append(item)
+            if rev!=self.rev or len(matches)!=1 or tick!=_ultimo_input() or not self.drive:return
+            self.done=win
+            result=await helper('hover',self.only,win=win,id=matches[0]['id'],since=tick)
+            if rev==self.rev and result.get('ok'):
+                await self.emit('anticipo','Ti seguo con il mouse. Il clic attende il tuo OK.')
+        except (Exception,A.CancelledError):
+            return
 
     async def focus(self,phrase,rev):
         try:

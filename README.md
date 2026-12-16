@@ -4,7 +4,7 @@ Assistente sperimentale per Windows. Scrivi o detta un obiettivo in italiano, se
 
 <img src="docs/jarvis.png" alt="Avvio di Jarvis Desktop con selezione del modello locale e opzioni voce" width="360">
 
-*Schermata dell’interfaccia durante un test isolato con un elenco di modelli simulato.*
+*Jarvis Desktop in Edge con Gemma 3 12B disponibile sul PC. Le opzioni mostrate sono state selezionate per la prova.*
 
 ## Prima prova
 
@@ -54,7 +54,21 @@ Il connettore locale accetta solo il loopback. Verifica che il tuo server esegua
 2. Scarica il [modello italiano piccolo di Vosk](https://alphacephei.com/vosk/models/vosk-model-small-it-0.22.zip). Estrailo in `modelli\vosk-model-small-it-0.22` oppure imposta `JARVIS_VOSK_MODEL` sulla cartella che contiene `am` e `conf`.
 3. Scegli **Usa la voce italiana offline**, avvia la sessione e consenti il microfono. Per ascoltare le risposte serve una voce italiana locale disponibile nel browser. Prova con le cuffie per limitare il ritorno audio.
 
-Vosk riconosce le frasi mentre la sintesi vocale può ancora parlare. Una nuova frase può interrompere l’attività. Il riconoscimento e la sintesi sono componenti separati. La qualità dipende da rumore, voce e microfono.
+Il microfono continua ad ascoltare mentre senti la risposta. Vosk trascrive in italiano, il modello locale distingue una domanda da un incarico sul PC e la voce di Windows legge una frase alla volta. Prova a chiedere «Come si formano le nuvole?» e poi di’ «Fermati» durante la risposta. Jarvis cerca di distinguere una correzione da un breve «va bene». Se il microfono si scollega, la sessione si ferma.
+
+#### Modello vocale full duplex facoltativo
+
+Per provare un singolo modello che riceve e produce audio contemporaneamente, avvia prima un server vocale sullo stesso PC. Poi seleziona **Collega un modello vocale full duplex**. Occorrono comunque Vosk e il modello delle azioni. La trascrizione locale resta il canale per i comandi e il server vocale non può approvare gesti né eseguire strumenti.
+
+Il profilo __sophon__ è predisposto per [Sophon Realtime](https://github.com/adventists-ai/sophon-realtime). Esempio per un servizio già attivo sulla porta 8780, nella stessa finestra di PowerShell in cui avvierai Jarvis.
+
+~~~powershell
+$env:JARVIS_DUPLEX_PROFILE = "sophon"
+$env:JARVIS_DUPLEX_URL = "ws://127.0.0.1:8780/v1/realtime"
+.\.venv\Scripts\python.exe jarvis.py
+~~~
+
+Per il protocollo [VoiceChat](https://github.com/NVIDIA/NeMo-Speech.cpp/blob/main/docs/api.md#voicechat-websocket-v1realtime-and-realtime) imposta il profilo __voicechat__ e la porta del tuo server. Il client richiede WebSocket locale, PCM16 mono in ingresso a 16 kHz e in uscita a 24 kHz. I test di protocollo usano server simulati. I pesi, il runtime e il supporto per la tua lingua dipendono dal server scelto. Se il collegamento manca, disattiva la casella e riavvia la sessione con la voce italiana standard.
 
 ### OpenAI
 
@@ -72,7 +86,13 @@ Il modello sceglie un passo tra le app individuate e i controlli esposti da Wind
 
 Il perimetro dei comandi Windows è indipendente dalla superficie video. Il modello può ricevere la richiesta, nomi delle app, dati sulle finestre aperte e, dopo l’approvazione della lettura, testo e nomi dei controlli della finestra scelta. Il server locale accetta una sola connessione autenticata. Il codice non scrive registrazioni audio o video su disco. Le politiche dei servizi collegati e la cronologia del browser sono indipendenti.
 
-Con **Porta davanti la finestra mentre parlo**, due riconoscimenti parziali coerenti possono anticipare il passaggio a una finestra già aperta e identificata in modo univoco. La finestra può cambiare prima che tu finisca di correggerti. Letture e gesti proposti richiedono conferme singole. Non affidare all’agente dati sensibili o operazioni irreversibili. Le protezioni e le verifiche automatiche possono sbagliare.
+### Mouse e tastiera sul desktop
+
+Per impostazione predefinita Jarvis usa i comandi accessibili delle applicazioni. Attiva **Usa mouse e tastiera reali** prima della sessione per vedere il puntatore raggiungere il bersaglio. Dopo la conferma il ponte Windows può fare clic, girare la rotellina o digitare testo Unicode in un campo vuoto verificato. L’opzione usa SendInput e lascia liberi gli appunti. Se riprendi il mouse o cambia il bersaglio, il gesto si interrompe. Un clic già inviato o parte del testo possono restare nell’app. Jarvis evita di ripetere automaticamente il gesto con un altro metodo.
+
+Con **Anticipa i movimenti mentre parlo**, dopo due riconoscimenti coerenti Jarvis può portare avanti una finestra già aperta. Con il mouse reale attivo può anche leggere localmente i nomi dei controlli della finestra in primo piano e raggiungere un pulsante univoco mentre finisci di parlare. La finestra o il puntatore possono cambiare prima della tua correzione. Il clic, la digitazione, lo scorrimento e la lettura della finestra da parte del modello attendono l’approvazione.
+
+Funziona tra applicazioni diverse, entro i limiti dei controlli identificabili. Finestre elevate, password, terminali e scorciatoie arbitrarie sono esclusi. Non affidare all’agente dati sensibili o operazioni irreversibili. Le protezioni e le verifiche automatiche possono sbagliare.
 
 ## Verifiche
 
@@ -87,6 +107,12 @@ Node.js serve solo per i test JavaScript. Per verificare anche un comando reale 
 .\build.ps1 -Laboratorio
 .\.venv\Scripts\python.exe -B -c "import asyncio, test_agente_pc as t; asyncio.run(t.laboratorio())"
 ```
+
+Per collaudare i gesti fisici, salva prima il lavoro e lascia liberi mouse e tastiera. Questa prova esplicita apre una finestra temporanea in primo piano, limita i gesti al suo processo e verifica clic, digitazione, movimento senza clic e rotellina. Se sposti il mouse o Windows non concede il primo piano, il test può interrompersi.
+
+~~~powershell
+.\.venv\Scripts\python.exe -B test_input_windows.py --smoke
+~~~
 
 ## Licenza
 

@@ -119,7 +119,8 @@ class DesktopBridge {
   var current=new LastInput{cbSize=(uint)Marshal.SizeOf(typeof(LastInput))};
   if(!GetLastInputInfo(ref current)||current.tick!=req.since.Value)throw new InvalidOperationException();
  }
- static object Geometry(Item item,Window w){
+ class GeometryInfo { public string id,name,kind; public int x,y,width,height; }
+ static GeometryInfo Geometry(Item item,Window w){
   try{
    var b=item.el.Current.BoundingRectangle;
    Rect r;
@@ -128,7 +129,7 @@ class DesktopBridge {
    int l=Math.Max(r.left,(int)Math.Ceiling(b.Left)), t=Math.Max(r.top,(int)Math.Ceiling(b.Top));
    int right=Math.Min(r.right,(int)Math.Floor(b.Right)), bottom=Math.Min(r.bottom,(int)Math.Floor(b.Bottom));
    if(right<=l||bottom<=t)return null;
-   return new{id=item.id, name=item.name, kind=item.kind, x=l+(right-l)/2, y=t+(bottom-t)/2, width=right-l,height=bottom-t};
+   return new GeometryInfo{id=item.id, name=item.name, kind=item.kind, x=l+(right-l)/2, y=t+(bottom-t)/2, width=right-l,height=bottom-t};
   }catch{return null;}
  }
  static object InspectPoint(Window w,Req req,List<Item> items){
@@ -147,6 +148,196 @@ class DesktopBridge {
   if(Inspect(w.h,req.restrictPid).key!=req.win||GetAncestor(WindowFromPoint(p),2)!=w.h)return new{ok=false};
   return new{ok=true,id=matches.Length==1?matches[0].id:"",hwnd=w.h.ToInt64()};
  }
+ // Il gesto fisico accetta solo un id restituito da scan. Mai coordinate dal modello.
+ [StructLayout(LayoutKind.Sequential)] struct Mouse { public int x,y; public uint data,flags,time; public UIntPtr extra; }
+ [StructLayout(LayoutKind.Sequential)] struct Key { public ushort code,scan; public uint flags,time; public UIntPtr extra; }
+ [StructLayout(LayoutKind.Explicit)] struct Payload {
+  [FieldOffset(0)] public Mouse mouse;
+  [FieldOffset(0)] public Key key;
+ }
+ [StructLayout(LayoutKind.Sequential)] struct Input { public uint type; public Payload value; }
+ [DllImport("user32.dll")] static extern uint SendInput(uint count,Input[] inputs,int size);
+ [DllImport("user32.dll")] static extern bool GetCursorPos(out PhysicalPoint p);
+ [DllImport("user32.dll")] static extern short GetAsyncKeyState(int vk);
+ [DllImport("user32.dll")] static extern int GetSystemMetrics(int index);
+ [DllImport("user32.dll")] static extern IntPtr MonitorFromPoint(PhysicalPoint pt,uint flags);
+ static void Require(bool ok){if(!ok)throw new InvalidOperationException();}
+ static Input Pointer(uint flags,int x=0,int y=0,uint data=0){
+  return new Input{value=new Payload{mouse=new Mouse{x=x,y=y,data=data,flags=flags}}};
+ }
+ static Input Unicode(char c,bool up){
+  return new Input{type=1,value=new Payload{key=new Key{scan=c,flags=up?6u:4u}}};
+ }
+ static int Absolute(int x,int origin,int size){
+  Require(size>0&&size<=65536&&x>=origin&&x<origin+size);
+  return (int)(((long)(x-origin)*65536+32768)/size);
+ }
+ static bool SafeText(string text){
+  if(String.IsNullOrWhiteSpace(text)||text.Length>350)return false;
+  string bmp=Regex.Replace(text,@"[\uD800-\uDBFF][\uDC00-\uDFFF]","X");
+  return Clean(bmp)==bmp&&!sensitive.IsMatch(text)&&!blocked.IsMatch(text)&&
+   !Regex.IsMatch(text,@"(?i)\d{7}|^[=+@]|://|^sk-|(?:javascript|data|file|shell|vbscript):|[\p{Cc}\p{Cf}]|(?:^|\s)(?:cmd|pwsh|powershell|wscript|cscript|mshta|rundll32)(?:\.exe)?\b");
+ }
+ static bool Scroll(Item it){return it.kind=="su"||it.kind=="giù";}
+ static Regex protectedInput=new Regex(@"(?i)\b(?:terminal|console|prompt|esegui|run|shell|script|developer tools|devtools|command|authenticator|passphrase|pin|token|credenziali|credit card|log in|ssh)\b");
+ static void VerifyHit(Window w,Item it,PhysicalPoint target){
+  Require(GetAncestor(WindowFromPoint(target),2)==w.h&&MonitorFromPoint(target,0)!=IntPtr.Zero);
+  var hit=AutomationElement.FromPoint(new System.Windows.Point(target.x,target.y));
+  var id=it.el.GetRuntimeId();
+  // Per la rotellina il punto può cadere sopra una riga del contenitore.
+  for(int n=0;n<16&&hit!=null;n++){
+   var c=hit.Current;
+   string label=Clean(c.Name)+" "+Clean(c.AutomationId);
+   Require(c.ProcessId==w.pid&&c.IsEnabled&&!c.IsPassword&&!c.IsOffscreen&&
+     !sensitive.IsMatch(label)&&!blocked.IsMatch(label)&&!protectedInput.IsMatch(label));
+   if(hit.GetRuntimeId().SequenceEqual(id))return;
+   Require(Scroll(it)||c.ControlType==ControlType.Text||c.ControlType==ControlType.Image);
+   object nested;
+   Require(!hit.TryGetCurrentPattern(ScrollPattern.Pattern,out nested)||!((ScrollPattern)nested).Current.VerticallyScrollable);
+   hit=TreeWalker.RawViewWalker.GetParent(hit);
+  }
+  throw new InvalidOperationException();
+ }
+ class Gesture {
+  public Window window;
+  public Req req;
+  public PhysicalPoint at,target;
+  // Un clic su un bersaglio completamente visibile può attivare la finestra
+  // come farebbe un utente. La digitazione richiede sempre il focus effettivo.
+  public IntPtr foreground;
+  static readonly int[] held={1,2,4,5,6,16,17,18,27,91,92};
+  public void Guard(bool onTarget){
+   uint pid;
+   PhysicalPoint p;
+   Require(foreground!=IntPtr.Zero&&GetForegroundWindow()==foreground&&
+    GetWindowThreadProcessId(window.h,out pid)!=0&&pid==window.pid&&
+    Title(window.h)==window.title&&!IsIconic(window.h)&&IsWindowVisible(window.h));
+   Require(GetAncestor(WindowFromPoint(target),2)==window.h);
+   Require(GetCursorPos(out p)&&p.x==at.x&&p.y==at.y);
+   if(onTarget)Require(at.x==target.x&&at.y==target.y&&GetAncestor(WindowFromPoint(p),2)==window.h);
+   foreach(int key in held)Require((GetAsyncKeyState(key)&0x8000)==0);
+   CheckInput(req);
+  }
+  public void Send(bool onTarget,params Input[] packets){
+   int size=Marshal.SizeOf(typeof(Input));
+   Guard(onTarget);
+   // LastInputInfo segnala anche i nostri eventi. Accettiamo solo il loro tick.
+   // Windows può assegnare alle battute il tick di consegna. Inizia il
+   // piccolo gruppo all'inizio del tick e riverifica l'input prima di inviarlo.
+   if(packets[0].type==1){
+    int prev=Environment.TickCount;
+    for(int wait=0;wait<22&&Environment.TickCount==prev;wait++)System.Threading.Thread.Sleep(1);
+    Guard(onTarget);
+   }
+   var tick=unchecked((uint)Environment.TickCount);
+   for(int i=0;i<packets.Length;i++){
+    if(packets[i].type==1)packets[i].value.key.time=tick;
+    else packets[i].value.mouse.time=tick;
+   }
+   uint sent=SendInput((uint)packets.Length,packets,size);
+   if(sent!=packets.Length){
+    // Down/up nello stesso blocco. Se interrotto inviamo solo il rilascio mancante.
+    if((sent&1)!=0&&sent<packets.Length)SendInput(1,new[]{packets[sent]},size);
+    throw new InvalidOperationException();
+   }
+   req.since=tick;
+   CheckInput(req);
+  }
+  public void Move(){
+   int left=GetSystemMetrics(76),top=GetSystemMetrics(77),width=GetSystemMetrics(78),height=GetSystemMetrics(79);
+   var start=at;
+   int count=Math.Min(30,10+(Math.Abs(target.x-at.x)+Math.Abs(target.y-at.y))/60);
+   for(int i=1;i<=count;i++){
+    double t=(double)i/count;
+    t=t*t*(3-2*t);
+    int x=start.x+(int)Math.Round((target.x-start.x)*t);
+    int y=start.y+(int)Math.Round((target.y-start.y)*t);
+    if(x==at.x&&y==at.y)continue;
+    var next=new PhysicalPoint{x=x,y=y};
+    if(MonitorFromPoint(next,0)==IntPtr.Zero)continue; // Spazio vuoto tra monitor.
+    Send(false,Pointer(0xc001,Absolute(x,left,width),Absolute(y,top,height)));
+    at=next;
+    System.Threading.Thread.Sleep(12);
+   }
+   Guard(true);
+  }
+  public void Type(Item it){
+   var field=(ValuePattern)it.pattern;
+   var text=req.text;
+   // Ogni piccolo gruppo è autorizzato solo nel campo che ha ricevuto il clic.
+   for(int start=0;;){
+    Guard(true);
+    var focus=AutomationElement.FocusedElement;
+    Require(focus!=null&&focus.GetRuntimeId().SequenceEqual(it.el.GetRuntimeId())&&
+     focus.Current.ProcessId==window.pid&&!focus.Current.IsPassword&&focus.Current.IsEnabled&&
+     focus.Current.HasKeyboardFocus&&!field.Current.IsReadOnly&&field.Current.Value==text.Substring(0,start));
+    if(start==text.Length)return;
+    VerifyHit(window,it,target);
+    var packets=new List<Input>();
+    int end=Math.Min(start+4,text.Length);
+    if(Char.IsHighSurrogate(text[end-1]))end++;
+    for(;start<end;start++){
+     packets.Add(Unicode(text[start],false));
+     packets.Add(Unicode(text[start],true));
+    }
+    Send(true,packets.ToArray());
+    System.Threading.Thread.Sleep(20);
+   }
+  }
+ }
+ static object Drive(Window w,Req req,List<Item> items){
+  Require(req.since.HasValue&&!req.x.HasValue&&!req.y.HasValue&&!IsIconic(w.h)&&
+    !protectedInput.IsMatch(w.title+" "+w.app));
+  var initial=items.Single(i=>i.id==req.id);
+  var box=Geometry(initial,w);
+  Require(box!=null&&box.width>2&&box.height>2);
+  Require(initial.kind=="scrivi"?SafeText(req.text):String.IsNullOrEmpty(req.text));
+  bool hover=req.op=="hover";
+  if(hover)Require(GetForegroundWindow()==w.h&&!Scroll(initial)&&
+   GetAncestor(WindowFromPoint(new PhysicalPoint{x=box.x,y=box.y}),2)==w.h);
+  var gesture=new Gesture{window=w,req=req,target=new PhysicalPoint{x=box.x,y=box.y}};
+  Require(GetCursorPos(out gesture.at));
+  CheckInput(req);
+  // Nessun clic per scoprire una finestra coperta. Se il punto è coperto
+  // o occorre la rotellina, richiedi il normale passaggio in primo piano.
+  if(!hover&&GetForegroundWindow()!=w.h&&(Scroll(initial)||GetAncestor(WindowFromPoint(gesture.target),2)!=w.h)){
+   if(!SetForegroundWindow(w.h))return new{ok=false};
+   System.Threading.Thread.Sleep(90);
+   Require(GetForegroundWindow()==w.h);
+  }
+  gesture.foreground=hover?w.h:GetForegroundWindow();
+  gesture.Guard(false);
+  VerifyHit(w,initial,gesture.target);
+  gesture.Move();
+  // Hover, focus o ridisegno possono aver cambiato il controllo dopo la proposta.
+  Require(Inspect(w.h,req.restrictPid).key==req.win);
+  var it=Controls(w).Single(i=>i.id==req.id);
+  var now=Geometry(it,w);
+  Require(now!=null&&now.x==box.x&&now.y==box.y&&now.width==box.width&&now.height==box.height);
+  VerifyHit(w,it,gesture.target);
+  if(hover)return new{ok=true};
+  if(Scroll(it)){
+   var scroll=(ScrollPattern)it.pattern;
+   double before=scroll.Current.VerticalScrollPercent;
+   bool up=it.kind=="su";
+   Require(before>=0&&(up?before>0:before<100));
+   Require(gesture.foreground==w.h);
+   gesture.Send(true,Pointer(0x800,0,0,up?120u:unchecked((uint)-120)));
+   System.Threading.Thread.Sleep(110);
+   gesture.Guard(true);
+   double after=scroll.Current.VerticalScrollPercent;
+   Require(after>=0&&(up?after<before:after>before));
+  }else{
+   if(it.kind=="scrivi")Require(((ValuePattern)it.pattern).Current.Value=="");
+   gesture.Send(true,Pointer(2),Pointer(4));
+   if(it.kind=="scrivi"){
+    System.Threading.Thread.Sleep(75);
+    gesture.foreground=w.h;
+    gesture.Type(it);
+   }
+  }
+  return new{ok=true};
+ }
  static object Run(Req r){
   var windows=Windows(r.restrictPid);
   if(r.op=="list")return new {windows=windows.Select(w=>new{key=w.key,title=w.title,app=w.app,instance=w.instance,focus=w.h==GetForegroundWindow()}).ToArray()};
@@ -159,6 +350,7 @@ class DesktopBridge {
   }
   if(r.op=="read")return VisibleText(w0,r);
   var items=Controls(w0);
+  if(r.op=="drive"||r.op=="hover")return Drive(w0,r,items);
   if(r.op=="point")return InspectPoint(w0,r,items);
   if(r.op=="scan"){
    var result=items.Select(i=>Geometry(i,w0)).Where(i=>i!=null).ToArray();

@@ -70,7 +70,76 @@ class TestVoce(unittest.IsolatedAsyncioTestCase):
         await self.v.feed(ON * 2)
         self.assertEqual(self.events, [])
         await self.v.feed(ON)
+        self.assertEqual(self.events, [])
+        await self.v.feed(ON * 2)
         self.assertEqual(self.events[0][0], "interrompi")
+
+    async def test_assent_and_correction(self):
+        self.v.speaking(True)
+        self.fake.PartialResult = lambda: '{"partial":"va"}'
+        self.fake.FinalResult = lambda: '{"text":"va bene"}'
+        await self.v.feed(ON * 12 + OFF * 32)
+        self.assertEqual(self.events, [])
+        self.fake.PartialResult = lambda: '{"partial":"sì"}'
+        await self.v.feed(ON * 12)
+        self.assertEqual(self.events, [])
+        self.fake.PartialResult = lambda: '{"partial":"sì però aspetta"}'
+        await self.v.feed(ON * 3)
+        self.assertEqual(self.events, [("interrompi", "Ti ascolto."), ("parziale", "sì però aspetta")])
+
+    async def test_ambiguous_partial_does_not_interrupt(self):
+        self.v.speaking(True)
+        self.fake.PartialResult = lambda: '{"partial":"ho"}'
+        self.fake.FinalResult = lambda: '{"text":"ok"}'
+        await self.v.feed(ON * 18 + OFF * 32)
+        self.assertEqual(self.events, [])
+
+    async def test_unstable_partial_after_brief_sound(self):
+        self.v.speaking(True)
+        self.fake.PartialResult = lambda: '{"partial":"ho"}'
+        self.fake.FinalResult = lambda: '{"text":""}'
+        await self.v.feed(ON * 13 + OFF * 10)
+        self.fake.PartialResult = lambda: '{"partial":"potrei"}'
+        await self.v.feed(OFF * 22)
+        self.assertEqual(self.events, [])
+
+    async def test_short_stop_while_speaking(self):
+        self.v.speaking(True)
+        self.fake.PartialResult = lambda: '{"partial":"stop"}'
+        self.fake.FinalResult = lambda: '{"text":"stop"}'
+        await self.v.feed(ON * 5)
+        self.assertEqual(self.events, [("interrompi", "Ti ascolto."), ("parziale", "stop")])
+        await self.v.feed(OFF * 32)
+        self.assertEqual(self.events[-1], ("frase", "stop"))
+        self.assertEqual(sum(k == "interrompi" for k, _ in self.events), 1)
+
+    async def test_no_partial_preserves_syllables(self):
+        self.v.speaking(True)
+        weak = struct.pack("<320h", *([160] * 320))
+        chunks = []
+        self.fake.AcceptWaveform = lambda b: chunks.append(b) or False
+        self.fake.PartialResult = lambda: '{"partial":""}'
+        self.fake.FinalResult = lambda: '{"text":"fermati"}'
+        await self.v.feed(weak * 15 + ON * 5)
+        self.assertEqual(self.events, [])
+        self.assertEqual(b"".join(chunks), weak * 15 + ON * 5)
+        await self.v.feed(OFF * 32)
+        self.assertEqual(self.events, [("interrompi", "Ti ascolto."), ("frase", "fermati")])
+
+    async def test_short_noise_and_delayed_asr(self):
+        self.v.speaking(True)
+        self.fake.PartialResult = lambda: '{"partial":""}'
+        self.fake.FinalResult = lambda: '{"text":""}'
+        await self.v.feed(ON * 5 + OFF * 32)
+        self.assertEqual(self.events, [])
+        await self.v.feed(ON * 48)
+        self.assertEqual(self.events, [("interrompi", "Ti ascolto.")])
+
+    async def test_assent_allowed_in_silence(self):
+        self.fake.PartialResult = lambda: '{"partial":"sì"}'
+        self.fake.FinalResult = lambda: '{"text":"sì"}'
+        await self.v.feed(ON * 10 + OFF * 32)
+        self.assertEqual(self.events[-1], ("frase", "sì"))
 
     async def test_invalid(self):
         await self.v.feed(b"x")

@@ -91,6 +91,67 @@ class Flusso(IsolatedAsyncioTestCase):
             z.part('Apri campione');z.part('Apri campione anzi no')
             self.assertIsNone(z.task)
 
+    async def test_puntatore_senza_clic(self):
+        z=Anticipo(AsyncMock(),10)
+        state=dict(title='Prova',app='Campione',key='unico',focus=True)
+        btn=dict(kind='premi',name='Verde',id='verde',x=2,y=3,width=40,height=20)
+        items=[btn]
+        ops=[]
+        async def helper(op,only,**kwargs):
+            ops.append((op,only,kwargs))
+            if op=='list':return {'windows':[state]}
+            if op=='scan':return {'items':items}
+            return {'ok':True}
+        async def parziali():
+            z.reset()
+            ops.clear()
+            z.part('Premi il pulsante verde')
+            self.assertIsNone(z.task)
+            z.part('Premi il pulsante verde nel laboratorio')
+            if z.task:await z.task
+            return [x[0] for x in ops]
+        with patch('sessione_visiva.helper',helper),patch('agente_pc._ultimo_input',return_value=9):
+            self.assertEqual(await parziali(),[])
+            z.drive=True
+            self.assertEqual(await parziali(),['list','scan','hover'])
+            self.assertEqual(ops[-1],('hover',10,dict(win='unico',id='verde',since=9)))
+            items.append(dict(btn,id='altro'))
+            self.assertEqual(await parziali(),['list','scan'])
+            items.pop()
+            with patch('agente_pc._ultimo_input',side_effect=[9,10]):
+                self.assertEqual(await parziali(),['list','scan'])
+            state['focus']=False
+            self.assertEqual(await parziali(),['list'])
+            z.emit.assert_awaited_once()
+
+    async def test_cambio_idea_durante_analisi(self):
+        z=Anticipo(AsyncMock(),10)
+        z.drive=True
+        started=A.Event()
+        async def helper(op,only,**params):
+            started.set()
+            await A.sleep(10)
+        with patch('sessione_visiva.helper',helper),patch('agente_pc._ultimo_input',return_value=42):
+            z.part('Premi Verde')
+            z.part('Premi Verde e poi')
+            await A.wait_for(started.wait(),1)
+            task=z.task
+            z.part('Premi Verde anzi no')
+            await A.wait_for(task,1)
+            self.assertIsNone(z.task)
+            z.emit.assert_not_awaited()
+
+    async def test_consenso_al_mouse_solo_per_sessione(self):
+        session=Session(SimpleNamespace(closed=False,send_json=AsyncMock()))
+        with patch('jarvis.arresto_globale',new_callable=AsyncMock):
+            try:
+                await session.configure(dict(mode='locale',drive='false'))
+                self.assertFalse(session.agent.drive or session.early.drive)
+                await session.configure(dict(mode='locale',drive=True))
+                self.assertTrue(session.agent.drive and session.early.drive)
+            finally:await session.stop()
+            self.assertFalse(session.agent.drive or session.early.drive)
+
     def test_contesto(self):
         c=Contesto()
         self.assertEqual(c.goal('Test A'),'Test A')

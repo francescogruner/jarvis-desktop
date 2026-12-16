@@ -186,6 +186,8 @@ class Agente:
     def __init__(self, m, emit, only=0, visual=None, preview=None):
         self.visual = visual
         self.preview = preview
+        self.drive = False
+        self.hide_preview = None
         self.m = m
         self.emit = emit
         self.only = only
@@ -366,20 +368,41 @@ class Agente:
         azione = ('Scorri '+kind if kind in ('su','giù') else kind.capitalize())+' «'+_pulito(nome,130)+'»'
         if value:
             azione += ' con «'+value+'»'
-        await self._indica(vista.win,item)
-        await self._approva(azione+' in '+_pulito(vista.win['title'],96)+'?')
-        tick = None if self.only else _ultimo_input()
+        drive = self.drive
+        if drive and not _posizione(item):
+            raise Interrotto('Nessuna posizione sicura per il mouse. Rendi visibile il controllo.')
+        # In modalità fisica il pannello potrebbe coprire il bersaglio prima
+        # della conferma. Solo il ponte può portare avanti la finestra approvata.
+        if not drive:
+            await self._indica(vista.win,item)
+        descrizione = ('Mouse e tastiera · ' if drive else '') + azione
+        await self._approva(descrizione+' in '+_pulito(vista.win['title'],96)+'?')
+        if self.drive != drive:
+            raise Interrotto('Modalità cambiata. Richiedi una nuova proposta.')
+        if drive and self.hide_preview:
+            self.hide_preview()
+        tick = _ultimo_input() if drive or not self.only else None
+        if drive and tick is None:
+            raise Interrotto('Mouse e tastiera richiedono Windows.')
         current = await self._leggi(vista.win)
         if not current.uguale(vista):
             raise Interrotto('Il contenuto della finestra è cambiato. Ho annullato il gesto.')
         _precedenza(tick)
-        await self._indica(current.win,current.items[i])
+        if not drive:
+            await self._indica(current.win,current.items[i])
         self._attivo()
         _precedenza(tick)
         guard = {'since':tick} if tick is not None else {}
-        result = await helper('act', self.only, win=vista.win['key'], id=item['id'], text=value,**guard)
-        if not result.get('ok'):
+        result = await helper('drive' if drive else 'act', self.only,
+                              win=vista.win['key'], id=item['id'], text=value,**guard)
+        if result.get('ok') is not True:
+            if drive:
+                raise Interrotto('Gesto interrotto. Verifica se è già avvenuto. Porta la finestra in primo piano e lascia libero il mouse prima di riprovare.')
             raise Interrotto('Windows non conferma il gesto richiesto.')
+        if kind == 'scrivi':
+            # Il ponte confronta il valore finale con il testo approvato. Le
+            # successive letture omettono deliberatamente i campi compilati.
+            azione += ' · testo verificato dal controllo di Windows'
         for _ in range(3):
             await asyncio.sleep(.32)
             w = next((x for x in await self._finestre() if _identita(x) == _identita(vista.win)), None)
@@ -472,6 +495,10 @@ Quando hai verificato il risultato dai tre campi distinti:
 La chiave prova è obbligatoria per fine. Copia nella prova solo parole presenti nella nuova vista.
 Se non è finito usa {"azione":"continua"}. Per chiedere aiuto usa {"azione":"chiarisci","testo":"Domanda?"}.
 """
+        if ' · testo verificato dal controllo di Windows' in esito:
+            regole += ('Il ponte ha riletto e verificato il testo inserito. I campi pieni vengono '
+                       'omessi. Per la sola digitazione usa come prova esatta '
+                       '"testo verificato dal controllo di Windows".\n')
         prompt = regole+json.dumps(dati,ensure_ascii=False,separators=(',',':'))
         if len(prompt)>14400:
             raise Interrotto('Vista troppo estesa per verificare il risultato.')
@@ -491,7 +518,9 @@ Se non è finito usa {"azione":"continua"}. Per chiedere aiuto usa {"azione":"ch
         if not storia or not isinstance(text,str) or not text.strip():
             raise Interrotto('Non ho ancora potuto verificare il risultato sul PC.')
         prova = risposta.get('prova') or text
-        if not _evidenza(prova,vista,storia):
+        if not (_evidenza(prova,vista,storia) or
+                (storia and ' · testo verificato dal controllo di Windows' in storia[-1]
+                 and prova == 'testo verificato dal controllo di Windows')):
             raise Interrotto('La risposta non trova riscontro nella vista aggiornata. Controlla il risultato.')
         if vista and not vista.uguale(await self._leggi(vista.win)):
             raise Interrotto('La vista è cambiata durante la verifica. Controlla il risultato.')

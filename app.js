@@ -4,7 +4,7 @@ const credential=location.hash.slice(1)
 history.replaceState(null,"","/")
 const socket=new WebSocket("ws://"+location.host+"/session")
 let epoch=0,active=false,approval=null,voice=null,prevSpeaking=false
-let pc=null,audio=null,channel=null,mic=null,turn="",timer=0,delegation=null,expires=0
+let out=null,spoken="",pc=null,audio=null,channel=null,mic=null,turn="",timer=0,delegation=null,expires=0
 let video=null,shareEpoch=0,interval=0,pending=false,prior=null,count=0
 const cloud=()=>document.querySelector("input[name=backend]:checked").value==="openai"
 const tx=(k,fields={})=>{if(socket.readyState===1)socket.send(JSON.stringify({k,...fields}))}
@@ -16,6 +16,8 @@ function promptMode(){
   $("consents").hidden=!cloud();$("modelRow").hidden=cloud()
   $("engine").textContent=cloud()?"API OpenAI a pagamento. Servono la chiave nel processo locale e l’accesso ai modelli scelti. La voce usa GPT-Live per un massimo di 5 minuti per sessione.":"Usa un modello sul PC tramite Ollama o LM Studio. Per parlare serve anche Vosk."
   $("voiceLabel").textContent=cloud()?"Invia il microfono a GPT-Live e attiva la voce a pagamento":"Usa la voce italiana offline"
+  $("duplexRow").hidden=$("duplexNote").hidden=cloud()||!$("voice").checked
+  if($("duplexRow").hidden)$("duplex").checked=false
   $("early").disabled=!$("voice").checked
   if(!$("voice").checked)$("early").checked=false
 }
@@ -76,14 +78,14 @@ $("screen").onclick=async()=>{
   }
 }
 function silence(){
-  clearTimeout(timer);turn="";voice?.quiet();hideApproval()
+  clearTimeout(timer);turn="";voice?.quiet();out?.clear();hideApproval()
 }
 function cut(){
   silence();tx("interrupt");$("partial").textContent=""
 }
 function shutdown(msg="Sessione chiusa."){
   active=false;epoch++;clearTimeout(expires)
-  silence();endScreen();voice?.stop();voice=null;prevSpeaking=false
+  silence();out?.close();out=null;endScreen();voice?.stop();voice=null;prevSpeaking=false
   if(channel?.readyState==="open")channel.send(JSON.stringify({type:"session.close"}))
   channel?.close();pc?.close();audio?.pause()
   if(audio)audio.srcObject=null
@@ -94,7 +96,7 @@ function shutdown(msg="Sessione chiusa."){
   $("turn").hidden=true
   for(const id of ["partial","request","audio"])$(id).textContent=""
   $("goal").value="";$("badge").textContent="Spento"
-  for(const id of ["voice","early","consent","images"])$(id).checked=false
+  for(const id of ["voice","early","consent","images","drive"])$(id).checked=false
   promptMode();status(msg)
 }
 function report(text,final=true){
@@ -107,7 +109,7 @@ function phrase(){
   const s=turn.trim();turn="";clearTimeout(timer)
   if(!s||!active)return
   if(s.length>430){cut();status("Richiesta troppo lunga. Ripeti in modo più breve.");return}
-  tx("goal",{text:s})
+  tx("goal",{text:s,spoken:true})
 }
 async function live(id){
   const stream=await navigator.mediaDevices.getUserMedia({video:false,audio:{echoCancellation:true,noiseSuppression:true,autoGainControl:true}})
@@ -148,12 +150,20 @@ async function live(id){
   if(active&&epoch===id)tx("sdp",{sdp:link.localDescription.sdp})
 }
 async function local(id){
+  if($("duplex").checked){
+    out=new UscitaJarvis(on=>{if(id===epoch)voice?.setExternalSpeaking(on)})
+    await out.open()
+    if(id!==epoch)return
+  }
   const instance=voice=new VoceJarvis(buf=>{
     if(epoch!==id||socket.readyState!==1||socket.bufferedAmount>650000)return
     if(prevSpeaking!==instance.speaking){prevSpeaking=instance.speaking;tx("tts",{on:prevSpeaking})}
     socket.send(new Blob([new Uint8Array([1]),buf]))
-  },msg=>{if(epoch===id)$("audio").textContent=msg},()=>{if(id===epoch)cut()})
-  await instance.start()
+  },msg=>{if(epoch===id)$("audio").textContent=msg},()=>{if(id===epoch)cut()},{semanticBargeIn:true,onLost:reason=>{if(id===epoch)shutdown(reason)}})
+  if(!await instance.start()&&id===epoch){
+    shutdown($("audio").textContent||"Non riesco ad avviare il microfono.")
+    return
+  }
   if(epoch!==id)instance.stop()
 }
 $("start").onclick=()=>{
@@ -164,7 +174,7 @@ $("start").onclick=()=>{
   $("audio").textContent=$("voice").checked?"Avvio voce…":"Microfono spento"
   $("keyboard").textContent="Esc ferma la sessione in Jarvis."
   status("Preparo il modello…")
-  tx("start",{mode:cloud()?"openai":"locale",model:$("model").value,consent:$("consent").checked,images:$("images").checked,voice:$("voice").checked,early:$("early").checked})
+  tx("start",{mode:cloud()?"openai":"locale",model:$("model").value,consent:$("consent").checked,images:$("images").checked,voice:$("voice").checked,early:$("early").checked,drive:$("drive").checked,duplex:$("duplex").checked})
 }
 $("stop").onclick=()=>shutdown()
 $("cut").onclick=$("cancel").onclick=cut
@@ -198,7 +208,7 @@ socket.onmessage=({data})=>{
   if(k==="ready"){
     if($("work").hidden)return
     active=true
-    $("badge").textContent=(cloud()?"OpenAI · ":"Locale · ")+msg
+    $("badge").textContent=(cloud()?"OpenAI · ":"Locale · ")+msg+($("drive").checked?" · Mouse":"")
     status("Scrivi un obiettivo. Prima di ogni gesto vedrai una proposta.")
     if(cloud()&&$("voice").checked)live(epoch).catch(()=>shutdown("Avvio voce non riuscito."))
     $("goal").focus();return
@@ -207,15 +217,28 @@ socket.onmessage=({data})=>{
   if(k==="hotkey"){$("keyboard").textContent=msg;return}
   if(k==="emergency"){shutdown(msg);return}
   if(k==="answer"){pc?.setRemoteDescription({type:"answer",sdp:d.sdp}).catch(()=>shutdown("Voce non disponibile."));return}
-  if(k==="mic"){local(epoch).catch(()=>{$("audio").textContent="Microfono non disponibile."});return}
-  if(k==="erroreVoce"){$("audio").textContent=msg;return}
+  if(k==="mic"){local(epoch).catch(()=>shutdown("Microfono non disponibile."));return}
+  if(k==="duplexErrore"||k==="erroreVoce"){shutdown(msg);return}
+  if(k==="pcmLocale"){out?.add(d.b);return}
+  if(k==="tagliaAudio"){out?.clear();return}
+  if(k==="duplexPronto"||k==="dialogoNativo"){status(msg);return}
+  if(k==="dialogoAttesa"){spoken="";status(msg);return}
+  if(k==="frammento"){
+    spoken=(d.primo?"":spoken+" ")+msg
+    status(spoken,"Jarvis");voice?.enqueue(msg);return
+  }
+  if(k==="fineDialogo"){status(msg,"Jarvis");return}
+  if(k==="finale"){
+    $("turn").hidden=false;$("request").textContent=msg;$("partial").textContent="";return
+  }
+  if(k==="resetDialogo"){voice?.quiet();out?.clear();hideApproval();$("partial").textContent="";status(msg);return}
   if(k==="frame"){if(video)$("signals").textContent="Schermo attivo · "+msg+" fotogrammi sul PC";return}
   if(k==="parziale"){$("partial").textContent=msg;return}
   if(k==="goal"){
     hideApproval();$("turn").hidden=false;$("request").textContent=msg;$("partial").textContent=""
     status("Verifico la richiesta…");return
   }
-  if(k==="reset"){hideApproval();$("partial").textContent="";status(msg);return}
+  if(k==="reset"){voice?.quiet();out?.clear();hideApproval();$("partial").textContent="";status(msg);return}
   if(k==="propostaPC"){
     approval=d.token;$("action").textContent=msg;$("decision").hidden=false
     $("cancel").focus();status("In attesa della tua scelta.")
@@ -226,8 +249,8 @@ socket.onmessage=({data})=>{
     hideApproval();status(msg,k==="finePC"?"Risultato":k==="errorePC"?(msg.endsWith('?')?'Ho una domanda':'Attività interrotta'):"Attività")
     const row=document.createElement("li");row.textContent=msg;$("steps").prepend(row)
     if($("steps").children.length>24)$("steps").lastElementChild.remove()
-    if(k==="finePC"){voice?.speak(msg);report("Il risultato è disponibile sul PC.")}
-    if(k==="errorePC"&&msg.endsWith("?"))voice?.speak(msg)
+    if(k==="finePC"){if(!out)voice?.speak(msg);report("Il risultato è disponibile sul PC.")}
+    if(!out&&k==="errorePC"&&msg.endsWith("?"))voice?.speak(msg)
     if(k==="errorePC")report("Controlla il messaggio sul PC. Il lavoro è interrotto.")
   }
 }

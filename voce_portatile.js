@@ -62,10 +62,16 @@
   localVoice(); // su alcuni browser inizializza la lista asincrona
 
   class VoceJarvis {
-    constructor(sendPCM, onState = () => {}, onInterrupt = () => {}) {
+    constructor(sendPCM, onState = () => {}, onInterrupt = () => {}, {semanticBargeIn = false, onLost = () => {}} = {}) {
       this.sendPCM = sendPCM;
       this.onState = onState;
       this.onInterrupt = onInterrupt;
+      this.onLost = onLost;
+      this.semanticBargeIn = semanticBargeIn;
+      this.queue = [];
+      this.external = this.between = false;
+      this.resumeAt = 0;
+      this.hold = null;
       this.epoch = this.ticket = 0;
       this.ctx = this.source = this.node = this.stream = null;
       this.utterance = this.wait = this.starting = null;
@@ -74,13 +80,47 @@
       this._hide = () => this.stop();
     }
 
+    _lost(epoch) {
+      if (epoch !== this.epoch) return;
+      this.stop();
+      const reason = "Microfono scollegato o flusso interrotto. Sessione fermata.";
+      this.onState(reason);
+      this.onLost(reason);
+    }
+
     get listening() { return this.ready; }
-    get speaking() { return !!this.utterance; }
+    get speaking() { return this.external || !!this.utterance || this.between; }
+
+    // Il proprietario del player esterno conserva il controllo del suo audio.
+    setExternalSpeaking(on) {
+      if (this.external && !on) this.tail = 10;
+      this.external = !!on;
+    }
 
     _reset() {
       this.noise = 0.002;
-      this.up = this.down = 0;
-      this.talking = false;
+      this.up = this.down = this.tail = this.voiced = 0;
+      this.talking = this.delegated = false;
+    }
+
+    // Suono sostenuto durante la risposta: sospensione reversibile prima del
+    // primo parziale. Un assenso non revoca la coda. La guardia speaking resta
+    // attiva finché il decoder non ha deciso o il player riprende.
+    _pauseLocal() {
+      if (!this.utterance || this.external || this.hold !== null || synth.paused ||
+          !synth.pause || !synth.resume) return;
+      try { synth.pause(); } catch { return; }
+      const timer = setTimeout(() => {
+        if (this.hold === timer) this._resumeLocal();
+      }, 1100);
+      this.hold = timer;
+    }
+
+    _resumeLocal() {
+      if (this.hold === null) return;
+      clearTimeout(this.hold);
+      this.hold = null;
+      try { synth.resume(); } catch {} // l'uscita può essere stata scollegata
     }
 
     _frame(block, epoch) {
@@ -92,26 +132,42 @@
         energy += sample * sample;
       }
       const rms = Math.sqrt(energy / (view.byteLength / 2));
-      const threshold = Math.max(this.speaking ? 0.021 : 0.009, Math.min(0.06, this.noise * 3.2));
-      if (!this.talking) {
-        this.up = rms > threshold ? this.up + 1 : 0;
-        if (rms < threshold && !this.speaking) this.noise = 0.975 * this.noise + 0.025 * rms;
-        if (this.up >= (this.speaking ? 3 : 2)) {
-          this.talking = true;
-          this.down = 0;
-          this.quiet();
-          this.onInterrupt();
-        }
-      } else {
-        this.down = rms < threshold * 0.68 ? this.down + 1 : 0;
-        if (this.down >= 32) { this.talking = false; this.up = 0; }
-      }
-      if (epoch !== this.epoch || !this.ready) return;
+      const guarded = this.speaking || this.tail > 0;
+      if (this.tail) this.tail--;
+      const threshold = Math.max(guarded ? 0.016 : 0.009, Math.min(0.06, this.noise * 3.2));
+      // Spedire anche le prime sillabe e tutto l'audio durante il TTS.
+      // Il server riceve lo stato del player PRIMA dell'eventuale cancellazione.
       try {
         this.sendPCM(block);
       } catch {
-        this.stop();
-        this.onState("Collegamento interrotto. Microfono spento.");
+        this._lost(epoch);
+        return;
+      }
+      if (epoch !== this.epoch || !this.ready) return;
+      if (this.talking || this.delegated) {
+        this.down = rms < threshold * 0.68 ? this.down + 1 : 0;
+        if (this.delegated && rms > threshold && ++this.voiced === 15) this._pauseLocal();
+        if (this.down >= (this.delegated ? 12 : 32)) {
+          this._resumeLocal();
+          this.talking = this.delegated = false;
+          this.up = 0;
+        }
+        return;
+      }
+      if (!guarded && rms < threshold) this.noise = 0.975 * this.noise + 0.025 * rms;
+      if (guarded && this.semanticBargeIn) {
+        // Il Vosk locale distingue «sì» da «sì, però aspetta». Mai azzerare
+        // il suo contesto con un secondo interrupt quando il TTS si ferma.
+        this.up = 0;
+        if (rms > threshold) { this.delegated = true; this.down = 0; this.voiced = 1; }
+        return;
+      }
+      this.up = rms > threshold ? this.up + 1 : 0;
+      if (this.up >= (guarded ? 15 : 2)) {
+        this.talking = true;
+        this.down = 0;
+        this.quiet();
+        this.onInterrupt();
       }
     }
 
@@ -146,7 +202,7 @@
           error = "Cancellazione dell’eco non disponibile. Prova un altro microfono.";
           throw Error();
         }
-        track.onended = () => { if (epoch === this.epoch) this.stop(); };
+        track.onended = () => this._lost(epoch);
         error = "Non riesco ad avviare l’audio locale. Controlla la WebView.";
         if (!await resumed) throw Error();
         if (epoch !== this.epoch) return false;
@@ -158,7 +214,7 @@
             if (epoch !== this.epoch) return false;
             node = new window.AudioWorkletNode(ctx, "jarvis-voce-pcm", {channelCount: 1, channelCountMode: "explicit"});
             node.port.onmessage = e => this._frame(e.data, epoch);
-            node.onprocessorerror = () => { if (epoch === this.epoch) this.stop(); };
+            node.onprocessorerror = () => this._lost(epoch);
           } catch {
             if (epoch !== this.epoch) return false;
           }
@@ -186,46 +242,129 @@
 
     quiet() {
       this.ticket++;
+      const pending = this.between;
+      this.queue.length = 0;
+      this.between = false;
       if (this.wait) { this.wait(); this.wait = null; }
-      if (this.utterance) {
-        this.utterance.onend = this.utterance.onerror = null;
-        this.utterance = null;
-        synth.cancel();
+      const u = this.utterance;
+      if (!u) {
+        this._resumeLocal();
+        if (pending && this.ready && !this.external) this.onState("Microfono attivo.");
+        return;
       }
+      this.utterance = null;
+      u.onend = u.onerror = null;
+      this.tail = 10;
+      // WebView2 su Windows può consegnare la cancellazione al sintetizzatore
+      // dopo il ritorno di cancel(). Non inviargli la nuova frase nello stesso giro.
+      this.resumeAt = Date.now() + 60;
+      try {
+        synth.cancel();
+      } catch {
+        // Anche una WebView in chiusura deve rilasciare microfono e worklet.
+        if (this.ready) this.onState("Non riesco a interrompere la voce di Windows.");
+        return;
+      } finally {
+        this._resumeLocal();
+      }
+      if (this.ready && !this.external) this.onState("Microfono attivo.");
     }
 
     speak(text) {
       this.quiet();
+      return this.enqueue(text);
+    }
+
+    // Il chiamante delimita i frammenti pronunciabili. Manteniamo una sola
+    // utterance nativa per volta, così quiet() può revocare anche il resto.
+    enqueue(text) {
       if (typeof text !== "string" || !text.trim() || this.talking) return false;
-      const ticket = this.ticket;
-      const play = voice => {
-        if (ticket !== this.ticket || this.talking) return false;
-        if (!voice) {
-          this.onState("Installa una voce italiana offline in Windows per sentire Jarvis.");
-          return false;
-        }
-        const u = new SpeechSynthesisUtterance(text.trim().slice(0, 1800));
-        u.voice = voice;
-        u.lang = voice.lang;
-        u.onend = u.onerror = () => {
-          if (this.utterance === u) {
-            this.utterance = null;
-            this.onState(this.ready ? "Microfono attivo." : "Voce terminata.");
-          }
-        };
-        this.utterance = u;
-        window.addEventListener("pagehide", this._hide);
-        synth.speak(u);
-        this.onState("Jarvis parla.");
-        return true;
-      };
-      const voice = localVoice();
-      if (voice || !synth || synth.getVoices().length) return play(voice);
-      const load = () => { this.wait?.(); this.wait = null; play(localVoice()); };
-      const timer = setTimeout(load, 1200);
-      synth.addEventListener("voiceschanged", load);
-      this.wait = () => { clearTimeout(timer); synth.removeEventListener("voiceschanged", load); };
+      let rest = text.trim();
+      if (rest.length > 16000 || this.queue.length > 125 ||
+          this.queue.reduce((n, frag) => n + frag.length, 0) + rest.length > 16000) return false;
+      while (rest.length > 1800) {
+        const split = rest.lastIndexOf(" ", 1800);
+        const end = split > 900 ? split : 1800;
+        this.queue.push(rest.slice(0, end));
+        rest = rest.slice(end).trimStart();
+      }
+      if (rest) this.queue.push(rest);
       window.addEventListener("pagehide", this._hide);
+      return this._play(this.ticket);
+    }
+
+    _delay(ticket, delay) {
+      const timer = setTimeout(() => {
+        if (ticket !== this.ticket || this.wait !== cancel) return;
+        this.wait = null;
+        this._play(ticket);
+      }, delay);
+      const cancel = () => clearTimeout(timer);
+      this.wait = cancel;
+      return true;
+    }
+
+    _play(ticket, loaded = false) {
+      if (ticket !== this.ticket) return false;
+      if (this.utterance || this.wait || !this.queue.length) return true;
+      if (this.resumeAt) {
+        const left = this.resumeAt - Date.now();
+        if (left > 0) return this._delay(ticket, left);
+        if (left > -500 && (synth?.speaking || synth?.pending)) return this._delay(ticket, 25);
+        this.resumeAt = 0;
+      }
+      const voice = localVoice();
+      if (!voice && !loaded && synth && !synth.getVoices().length) {
+        const load = () => {
+          if (ticket !== this.ticket || this.wait !== cancel) return;
+          cancel();
+          this.wait = null;
+          this._play(ticket, true);
+        };
+        const timer = setTimeout(load, 1200);
+        const cancel = () => { clearTimeout(timer); synth.removeEventListener("voiceschanged", load); };
+        this.wait = cancel;
+        synth.addEventListener("voiceschanged", load);
+        return true;
+      }
+      if (!voice) {
+        this.queue.length = 0;
+        this.between = false;
+        this.onState("Installa una voce italiana offline in Windows per sentire Jarvis.");
+        return false;
+      }
+      const u = new SpeechSynthesisUtterance(this.queue.shift());
+      u.voice = voice;
+      u.lang = voice.lang;
+      const finish = failed => {
+        if (ticket !== this.ticket || this.utterance !== u) return;
+        this.utterance = null;
+        u.onend = u.onerror = null;
+        this.tail = 10;
+        this._resumeLocal();
+        this.between = !failed && this.queue.length > 0;
+        if (this.between) {
+          this._delay(ticket, 0);
+          return;
+        }
+        if (failed) {
+          this.queue.length = 0;
+          this.onState("Sintesi locale interrotta. Controlla la voce di Windows.");
+        } else if (!this.external) {
+          this.onState(this.ready ? "Microfono attivo." : "Voce terminata.");
+        }
+      };
+      u.onend = () => finish(false);
+      u.onerror = () => finish(true);
+      this.utterance = u;
+      this.between = false;
+      try {
+        synth.speak(u);
+      } catch {
+        finish(true);
+        return false;
+      }
+      if (this.utterance === u) this.onState("Jarvis parla.");
       return true;
     }
 
@@ -233,6 +372,7 @@
       this.epoch++;
       this.ready = false;
       this.starting = null;
+      this.external = false;
       this.quiet();
       window.removeEventListener("pagehide", this._hide);
       this.stream?.getTracks().forEach(t => { t.onended = null; t.stop(); });

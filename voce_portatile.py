@@ -51,22 +51,47 @@ def _text(payload, key):
     return " ".join(value.split()) if isinstance(value, str) else ""
 
 
+# Assensi brevi pronunciati mentre parla Jarvis. Se segue anche una sola
+# parola diversa si tratta invece di una nuova richiesta, comprese le correzioni.
+_ASSENSI = frozenset({
+    "sì", "si", "ok", "okay", "va bene", "d'accordo", "certo", "capito", "bene",
+    "giusto", "perfetto", "mh", "mhm", "ah", "eh", "aha", "uh", "oh",
+    "sì sì", "si si", "ok ok", "sì va bene", "si va bene", "ah sì", "ah si",
+})
+
+
+_ARRESTI = frozenset({
+    "stop", "basta", "ferma", "fermati", "aspetta", "pausa", "annulla", "interrompi", "no",
+})
+
+
+def _assenso(text, partial=False):
+    clean = text.casefold().replace("’", "'").strip(" .,!?")
+    return clean in _ASSENSI or (partial and clean in {"va", "d", "d'", "e", "è", "ho"})
+
+
 class _Stream:
     """Stato del riconoscitore confinato a una sola catena di chiamate seriali."""
 
     def __init__(self):
         self.model, self.rec = _load()
         self.pending = b""
-        self.pre = deque(maxlen=12)
+        self.pre = deque(maxlen=20)  # 400 ms prima della soglia, anche durante il TTS.
         self.noise = 0.002
+        self.tail = 0
         self.reset()
 
     def reset(self):
-        self.active = False
+        self.active = self.guarded = self.interrupted = False
         self.high = self.low = self.age = self.voiced = 0
         self.pieces = []
         self.last = ""
         self.pre.clear()
+
+    def _interrupt(self, events):
+        if not self.interrupted:
+            self.interrupted = True
+            events.append(("interrompi", "Ti ascolto."))
 
     def advance(self, pcm, speaking):
         events = []
@@ -76,18 +101,21 @@ class _Stream:
         for offset in range(0, n, _FRAME):
             block = frames[offset:offset + _FRAME]
             rms = _rms(block)
-            threshold = max(0.021 if speaking else 0.009, min(0.06, self.noise * 3.2))
+            self.tail = 10 if speaking else max(0, self.tail - 1)
+            guarded = speaking or self.tail > 0
+            threshold = max(0.016 if guarded else 0.009, min(0.06, self.noise * 3.2))
             if not self.active:
                 self.pre.append(block)
                 self.high = self.high + 1 if rms > threshold else 0
-                if rms < threshold and not speaking:
+                if rms < threshold and not guarded:
                     self.noise = 0.975 * self.noise + 0.025 * rms
-                if self.high < (3 if speaking else 2):
+                if self.high < (3 if guarded else 2):
                     continue
                 self.active = True
+                self.guarded = guarded
                 self.voiced = self.high - 1
-                events.append(("interrompi", "Ti ascolto."))
-                speaking = False
+                if not guarded:
+                    self._interrupt(events)
                 block = b"".join(self.pre)
                 self.pre.clear()
             self.age += 1
@@ -109,18 +137,32 @@ class _Stream:
             if self.low >= 32:
                 tail = _text(self.rec.FinalResult(), "text")
                 phrase = " ".join(self.pieces + [tail]).strip()
-                if self.voiced >= 4 and phrase:
+                if self.voiced >= 4 and phrase and not (self.guarded and _assenso(phrase)):
+                    self._interrupt(events)
                     events.append(("frase", phrase))
                 elif self.last:
                     events.append(("parziale", ""))
                 self.rec.Reset()
                 self.reset()
-            elif self.age % 6 == 0:
+            elif self.age % (3 if self.guarded and not self.interrupted else 6) == 0:
                 part = _text(self.rec.PartialResult(), "partial")
                 preview = " ".join(self.pieces + [part]).strip()
+                if preview and self.guarded:
+                    if _assenso(preview, partial=True):
+                        continue
+                    # Su suoni brevissimi Vosk può cambiare più volte ipotesi
+                    # durante il silenzio. Solo per questi attendiamo il finale,
+                    # senza rallentare le richieste esplicite di arresto.
+                    if self.voiced < 20 and self.low >= 5 and preview.casefold() not in _ARRESTI:
+                        continue
                 if preview and preview != self.last:
+                    # Per «stop» o una correzione non aspettare la frase finale.
+                    self._interrupt(events)
                     events.append(("parziale", preview))
                     self.last = preview
+                elif self.guarded and self.voiced >= 45 and self.low == 0:
+                    # Con parlato sostenuto e decoder ancora incerto cedi il turno.
+                    self._interrupt(events)
         return events
 
 
@@ -133,7 +175,7 @@ class Voce:
         self._speaking = False
 
     def speaking(self, enabled: bool):
-        """Segnale facoltativo del sintetizzatore per una soglia di ingresso più alta."""
+        """Durante la risposta il decoder continua a ricevere audio e filtra gli assensi brevi."""
         self._speaking = bool(enabled)
 
     async def open(self):

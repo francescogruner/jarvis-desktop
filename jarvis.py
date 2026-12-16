@@ -13,12 +13,12 @@ from agente_pc import Agente
 from puntatore_pc import Puntatore
 from provider_modelli import Modello
 from sessione_visiva import Occhi,Piano,Anticipo,Contesto
-from voce_portatile import Voce
+from ascolto_pc import Ascolto
 import openai_live
 import diagnostica
 
 BASE=Path(__file__).resolve().parent
-FILES={'/':'index.html','/app.js':'app.js','/app.css':'app.css','/voce_portatile.js':'voce_portatile.js'}
+FILES={'/uscita_locale.js':'uscita_locale.js','/':'index.html','/app.js':'app.js','/app.css':'app.css','/voce_portatile.js':'voce_portatile.js'}
 STOP=re.compile(
     r'(?i)^(?:jarvis[, ]+)?(?:stop|ferma(?:ti)?|basta|aspetta|annulla|pausa|lascia stare|interrompi)'
     r'(?: tutto| il lavoro| la richiesta| un momento| un attimo)?(?:,? per favore)?[.?! ]*$')
@@ -56,8 +56,11 @@ class Session:
         self.pointer=Puntatore(only)
         self.early=Anticipo(self.emit,only)
         self.agent=Agente(self.plan,self.emit,only=only,visual=self.plan.visual,preview=self.pointer.preview)
+        self.agent.hide_preview=self.pointer.hide
         self.history=Contesto()
-        self.voice=Voce(self.on_voice)
+        self.ascolto=Ascolto(self.emit,self.command,self.pause,self.partial)
+        self.voice=self.ascolto.voice
+        self.stop_part=False
         self.init=None
         self.work=None
         self.configured=self.early_enabled=self.cloud_voice=self.local_voice=False
@@ -70,7 +73,11 @@ class Session:
             try:await self.ws.send_json(dict(k=k,msg=msg[:3000],**args))
             except ConnectionError:self.pause()
 
+    def partial(self,text):
+        if self.early_enabled:self.early.part(text)
+
     def pause(self):
+        self.ascolto.dialogo.cancel()
         self.agent.stop()
         self.pointer.hide()
         self.early.reset()
@@ -78,6 +85,7 @@ class Session:
         self.work=None
 
     async def stop(self):
+        self.agent.drive=self.early.drive=False
         self.rev+=1
         self.pause()
         self.history.clear()
@@ -91,7 +99,8 @@ class Session:
             self.init.cancel()
             await A.gather(self.init,return_exceptions=True)
         self.init=None
-        await self.voice.close()
+        await self.ascolto.close()
+        self.stop_part=False
         await self.plan.switch()
 
     async def configure(self,d):
@@ -102,6 +111,7 @@ class Session:
         if cloud and d.get('consent') is not True:raise PermissionError()
         provider=Modello.da_ambiente(mode,consenso=cloud,nome=None if cloud else d.get('model') or None)
         self.cloud_voice=cloud and d.get('voice') is True
+        self.early.drive=self.agent.drive=d.get('drive') is True
         self.early_enabled=d.get('early') is True
         await self.plan.switch(provider,images=not cloud or d.get('images') is True)
         await provider.open()
@@ -109,7 +119,7 @@ class Session:
         await self.emit('ready',provider.nome)
         self.hotkey=A.create_task(arresto_globale(self,self.rev))
         if not cloud and d.get('voice') is True:
-            self.local_voice=bool(await self.voice.open())
+            self.local_voice=bool(await self.ascolto.avvia(provider,d.get('duplex') is True))
             if self.local_voice and self.configured:await self.emit('mic','Microfono disponibile.')
 
     async def signal(self,sdp,rev):
@@ -125,7 +135,7 @@ class Session:
             self.pause()
             await self.emit('reset','Ti ascolto.')
         elif k=='parziale':
-            if STOP.fullmatch(msg.strip()):self.pause()
+            if STOP.fullmatch(msg.strip()):self.pause();self.stop_part=True
             elif self.early_enabled:self.early.part(msg)
             await self.emit(k,msg)
         elif k=='frase':
@@ -181,7 +191,13 @@ class Session:
         elif k=='interrupt':
             self.pause()
             await self.emit('reset','Attività interrotta. Puoi correggere la richiesta.')
-        elif k=='goal':await self.command(d.get('text'))
+        elif k=='goal':
+            if self.stop_part and d.get('spoken') is True:
+                self.stop_part=False
+                return await self.command('stop')
+            self.stop_part=False
+            self.ascolto.cut()
+            await self.command(d.get('text'))
         elif k=='approve':
             if not self.agent.approve(d.get('token')):
                 self.pause()
@@ -190,7 +206,7 @@ class Session:
     async def media(self,buf):
         if not self.configured or not buf:return
         if buf[0]==1 and self.local_voice and len(buf)==641:
-            await self.voice.feed(buf[1:])
+            await self.ascolto.pcm(buf[1:])
         if buf[0] in (3,4) and self.occhi.active and self.plan.images:
             self.occhi.add(buf[1:],buf[0]==3)
             if self.occhi.total%8==1:await self.emit('frame',str(self.occhi.total))
