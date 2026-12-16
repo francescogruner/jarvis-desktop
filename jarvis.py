@@ -12,6 +12,7 @@ from aiohttp import web,WSMsgType
 from agente_pc import Agente
 from puntatore_pc import Puntatore
 from provider_modelli import Modello
+from motore_c import MotoreC, stato as stato_motore
 from sessione_visiva import Occhi,Piano,Anticipo,Contesto
 from ascolto_pc import Ascolto
 import openai_live
@@ -113,12 +114,22 @@ class Session:
         if mode not in ('locale','openai'):raise ValueError()
         cloud=mode=='openai'
         if cloud and d.get('consent') is not True:raise PermissionError()
-        provider=Modello.da_ambiente(mode,consenso=cloud,nome=None if cloud else d.get('model') or None)
+        motore=d.get('motoreC',False)
+        supporto=d.get('supporto',False)
+        if (type(motore) is not bool or type(supporto) is not bool or
+                (cloud and motore) or (supporto and not motore)):
+            raise ValueError()
+        provider=None
+        if not motore or supporto:
+            provider=Modello.da_ambiente(mode,consenso=cloud,nome=None if cloud else d.get('model') or None)
+        if motore:
+            provider=MotoreC(self.emit,provider)
         self.cloud_voice=cloud and d.get('voice') is True
         self.early.drive=self.agent.drive=d.get('drive') is True
         self.early_enabled=d.get('early') is True and d.get('voice') is True
         self.early.model=None if cloud else provider
-        await self.plan.switch(provider,images=not cloud or d.get('images') is True)
+        immagini=(d.get('images') is True if cloud else not motore or supporto)
+        await self.plan.switch(provider,images=immagini)
         await provider.open()
         self.configured=True
         await self.emit('ready',provider.nome)
@@ -175,7 +186,7 @@ class Session:
         if k=='models' and not self.configured:
             try:models=await Modello.elenco_locale()
             except Exception:models=[]
-            return await self.emit('models','',names=models,default=os.getenv('JARVIS_LOCAL_MODEL',''))
+            return await self.emit('models','',names=models,default=os.getenv('JARVIS_LOCAL_MODEL',''),motoreC=stato_motore())
         if k=='start':
             try:await self.configure(d)
             except Exception:
@@ -201,6 +212,19 @@ class Session:
             self.stop_part=False
             self.pause()
             await self.emit('reset','Attività interrotta. Puoi correggere la richiesta.')
+        elif k=='dialogoC' and isinstance(self.plan.alt,MotoreC):
+            text=d.get('text')
+            if not isinstance(text,str) or not text.strip() or len(text)>430:
+                return await self.emit('errorePC','Scrivi una domanda tra 1 e 430 caratteri.')
+            self.pause()
+            self.ascolto.cut()
+            self.history.clear()
+            await self.emit('goal',text)
+            if STOP.fullmatch(text.strip()):
+                self.ascolto.dialogo.cancel(clear=True)
+                return await self.emit('resetDialogo','Conversazione interrotta.')
+            # Solo risposta. Nessun callback verso il pianificatore o il desktop.
+            self.ascolto.dialogo.start(text,self.plan.alt,None)
         elif k=='goal':
             if self.stop_part and d.get('spoken') is True:
                 self.stop_part=False

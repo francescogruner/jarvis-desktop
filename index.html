@@ -18,7 +18,12 @@
   <label><input type="radio" name="backend" value="openai"> OpenAI</label>
  </fieldset>
  <p id="engine">Usa un modello sul PC tramite Ollama o LM Studio. Per parlare serve anche Vosk.</p>
- <label id="modelRow" for="model">Modello locale
+ <label id="motoreCRow" hidden><input type="checkbox" id="motoreC"> Usa il motore C con GGUF</label>
+ <div id="supportoCRow" hidden>
+  <label><input type="checkbox" id="supportoC"> Autorizzo il modello locale di supporto</label>
+  <p class="note">Può ricevere immagini quando condividi lo schermo e la richiesta completa se il motore C supera il limite o fallisce. Serve per i piani PC lunghi. Nessun passaggio a OpenAI.</p>
+ </div>
+ <label id="modelRow" for="model"><span id="modelLabel">Modello locale</span>
    <select id="model"><option value="">Predefinito del server</option></select>
  </label>
  <div id="consents" hidden>
@@ -42,6 +47,7 @@
 <section id="work" hidden>
  <div class="tools"><button id="screen">Condividi schermo</button><button id="stop" class="danger">Stop</button></div>
  <p id="signals"></p>
+ <p id="statoMotoreC" class="note" role="status" hidden></p>
  <div id="rapidoArea" hidden>
   <label><input type="checkbox" id="rapidoLive"> Clic rapido per pagine, zoom e riproduzione</label>
   <p class="note" role="status" id="statoRapido">Clic rapido spento.</p>
@@ -56,6 +62,7 @@
  </div>
  <form id="ask">
    <label for="goal">Chiedi a Jarvis</label>
+  <label id="dialogoCMode" hidden><input type="checkbox" id="soloC"> Testo digitato solo per conversare, senza azioni sul PC</label>
    <div class="composer"><input id="goal" type="text" maxlength="430" autocomplete="off" placeholder="Cosa vuoi fare sul PC?" required>
    <button id="send" class="gold" aria-label="Invia">↑</button></div>
  </form>

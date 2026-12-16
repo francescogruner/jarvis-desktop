@@ -18,6 +18,7 @@ import time
 import catalogo_pc as catalogo
 from desktop import canon, helper
 from provider_modelli import ErroreModello
+from motore_c import ErroreC
 
 LIMITE = 12
 VALIDITA = 75
@@ -253,6 +254,9 @@ class Agente:
             await self.emit('finePC', result)
         except asyncio.CancelledError:
             raise
+        except ErroreC as e:
+            if self._rev == rev:
+                await self.emit('errorePC',str(e))
         except ErroreModello:
             if self._rev == rev:
                 suggerimento = ('Verifica modello, chiave e disponibilità del progetto OpenAI.'

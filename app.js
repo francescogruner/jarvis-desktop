@@ -6,6 +6,9 @@ const socket=new WebSocket("ws://"+location.host+"/session")
 let epoch=0,active=false,approval=null,voice=null,prevSpeaking=false
 let out=null,spoken="",pc=null,audio=null,channel=null,mic=null,liveTurn=null,delegation=null,expires=0
 let video=null,shareEpoch=0,interval=0,pending=false,prior=null,count=0
+let statoC="assente"
+const usaC=()=>!cloud()&&statoC==="pronto"&&$("motoreC").checked
+const conSupporto=()=>usaC()&&$("supportoC").checked
 const cloud=()=>document.querySelector("input[name=backend]:checked").value==="openai"
 const tx=(k,fields={})=>{if(socket.readyState===1)socket.send(JSON.stringify({k,...fields}))}
 const status=(text,heading="Stato")=>{$("heading").textContent=heading;$("status").textContent=text}
@@ -27,10 +30,24 @@ $("rapidoLive").onchange=()=>{
   statoRapido()
   if(active)tx("rapidoPC",{on:!cloud()&&$("drive").checked&&$("rapido").checked})
 }
+$("motoreC").onchange=()=>{
+  $("supportoC").checked=false
+  promptMode()
+}
+$("supportoC").onchange=promptMode
+$("soloC").onchange=()=>{
+  if(active)cut()
+  $("goal").placeholder=$("soloC").checked?"Cosa vuoi chiedermi?":"Cosa vuoi fare sul PC?"
+}
 function promptMode(){
   statoRapido()
-  $("consents").hidden=!cloud();$("modelRow").hidden=cloud()
+  $("consents").hidden=!cloud();$("modelRow").hidden=cloud()||(usaC()&&!conSupporto())
+  $("motoreCRow").hidden=cloud()||statoC!=="pronto"
+  $("supportoCRow").hidden=!usaC()
+  $("modelLabel").textContent=usaC()?"Modello locale di supporto":"Modello locale"
   $("engine").textContent=cloud()?"API OpenAI a pagamento. Servono la chiave nel processo locale e l’accesso ai modelli scelti. La voce usa GPT-Live per un massimo di 5 minuti per sessione.":"Usa un modello sul PC tramite Ollama o LM Studio. Per parlare serve anche Vosk."
+  if(usaC())$("engine").textContent="Motore C sul PC. ChatML, 512 token totali e fino a 96 per risposta. Per la voce serve anche Vosk."
+  else if(!cloud()&&statoC==="invalido")$("engine").textContent+=" Controlla i percorsi JARVIS_ENGINE e JARVIS_GGUF per attivare il motore C."
   $("voiceLabel").textContent=cloud()?"Invia il microfono a GPT-Live e attiva la voce a pagamento":"Usa la voce italiana offline"
   $("duplexRow").hidden=$("duplexNote").hidden=cloud()||!$("voice").checked
   if($("duplexRow").hidden)$("duplex").checked=false
@@ -39,7 +56,7 @@ function promptMode(){
   if(!$("voice").checked)$("early").checked=false
 }
 $("choices").onchange=()=>{
-  for(const id of ["voice","early","images","consent"])$(id).checked=false
+  for(const id of ["voice","early","images","consent","motoreC","supportoC"])$(id).checked=false
   promptMode()
 }
 $("voice").onchange=promptMode
@@ -115,7 +132,7 @@ function shutdown(msg="Sessione chiusa."){
   $("turn").hidden=true
   for(const id of ["partial","request","audio"])$(id).textContent=""
   $("goal").value="";$("badge").textContent="Spento"
-  for(const id of ["voice","early","consent","images","drive"])$(id).checked=false
+  for(const id of ["voice","early","consent","images","drive","motoreC","supportoC"])$(id).checked=false
   promptMode();status(msg)
 }
 function report(text,final=true){
@@ -231,12 +248,17 @@ async function local(id){
 $("start").onclick=()=>{
   if(cloud()&&!$("consent").checked){status("Conferma i costi e i dati inviati oppure seleziona Locale.");return}
   $("start").disabled=true;$("setup").hidden=true;$("work").hidden=false
-  $("screen").disabled=cloud()&&!$("images").checked
+  $("screen").disabled=cloud()?!$("images").checked:usaC()&&!conSupporto()
+  $("dialogoCMode").hidden=!usaC()
+  $("soloC").checked=usaC()&&!conSupporto()
+  $("goal").placeholder=$("soloC").checked?"Cosa vuoi chiedermi?":"Cosa vuoi fare sul PC?"
+  $("statoMotoreC").hidden=!usaC()
+  $("statoMotoreC").textContent=conSupporto()?"C per il testo. Supporto locale autorizzato.":"Solo motore C. Nessuna immagine."
   $("signals").textContent=$("screen").disabled?"Immagini escluse da questa sessione":"Schermo spento"
   $("audio").textContent=$("voice").checked?"Avvio voce…":"Microfono spento"
   $("keyboard").textContent="Esc ferma la sessione in Jarvis."
   status("Preparo il modello…")
-  tx("start",{mode:cloud()?"openai":"locale",model:$("model").value,consent:$("consent").checked,images:$("images").checked,voice:$("voice").checked,early:$("early").checked,drive:$("drive").checked,duplex:$("duplex").checked,haru:$("duplex").checked&&$("native").value==="haru"})
+  tx("start",{motoreC:usaC(),supporto:conSupporto(),mode:cloud()?"openai":"locale",model:$("model").value,consent:$("consent").checked,images:$("images").checked,voice:$("voice").checked,early:$("early").checked,drive:$("drive").checked,duplex:$("duplex").checked,haru:$("duplex").checked&&$("native").value==="haru"})
 }
 $("stop").onclick=()=>shutdown()
 $("cut").onclick=$("cancel").onclick=cut
@@ -245,7 +267,7 @@ $("ask").onsubmit=e=>{
   e.preventDefault()
   const t=$("goal").value.trim()
   if(!active||!t)return
-  silence();tx("goal",{text:t});$("goal").value=""
+  silence();tx(usaC()&&$("soloC").checked?"dialogoC":"goal",{text:t});$("goal").value=""
 }
 window.addEventListener("keydown",e=>{if(e.key==="Escape"){e.preventDefault();shutdown()}})
 window.addEventListener("pagehide",()=>{shutdown();socket.close()})
@@ -255,6 +277,7 @@ socket.onmessage=({data})=>{
   const d=JSON.parse(data),k=d.k,msg=d.msg||""
   if(k==="hello"){tx("models");status("Controllo il server locale…");return}
   if(k==="models"){
+    statoC=d.motoreC||"assente";promptMode()
     const box=$("model")
     box.replaceChildren()
     const names=d.names.slice()
@@ -263,7 +286,7 @@ socket.onmessage=({data})=>{
     names.forEach(id=>box.append(new Option(id,id)))
     if(d.default)box.value=d.default
     $("start").disabled=false
-    status(d.names.length?"Scegli un modello con visione se vuoi condividere lo schermo.":"Server locale non rilevato. Puoi avviarlo prima della prima richiesta o usare OpenAI.")
+    status(statoC==="pronto"?"Motore C disponibile nelle opzioni locali.":d.names.length?"Scegli un modello con visione se vuoi condividere lo schermo.":"Server locale non rilevato. Puoi avviarlo prima della prima richiesta o usare OpenAI.")
     return
   }
   if(k==="fatal"){shutdown(msg);return}
@@ -271,11 +294,12 @@ socket.onmessage=({data})=>{
     if($("work").hidden)return
     active=true
     $("badge").textContent=(cloud()?"OpenAI · ":"Locale · ")+msg+($("drive").checked?" · Mouse":"")
-    statoRapido();status("Scrivi un obiettivo. Condividi il monitor per usare la navigazione rapida in locale.")
+    statoRapido();status(usaC()?"Il modello C si carica alla prima richiesta. Controlla se il testo è in modalità solo conversazione.":"Scrivi un obiettivo. Condividi il monitor per usare la navigazione rapida in locale.")
     if(cloud()&&$("voice").checked)live(epoch).catch(()=>shutdown("Avvio voce non riuscito."))
     $("goal").focus();return
   }
   if(!active)return
+  if(k==="motoreLocale"&&usaC()){$("statoMotoreC").textContent=msg;return}
   if(k==="rapidoPC"){
     if(video&&$("rapidoLive").checked&&!cloud()&&$("drive").checked)$("statoRapido").textContent=msg
     return
@@ -320,6 +344,7 @@ socket.onmessage=({data})=>{
     if($("steps").children.length>24)$("steps").lastElementChild.remove()
     if(k==="finePC"){if(!out)voice?.speak(msg);report("Il risultato è disponibile sul PC.")}
     if(!out&&k==="errorePC"&&msg.endsWith("?"))voice?.speak(msg)
+    if(k==="errorePC"&&usaC())voice?.quiet()
     if(k==="errorePC")report("Controlla il messaggio sul PC. Il lavoro è interrotto.")
   }
 }

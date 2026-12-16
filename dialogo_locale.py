@@ -1,5 +1,7 @@
 """Conversazione sul PC. Il modello conversa o rinvia la frase originale al pianificatore."""
 import asyncio
+from contextlib import aclosing
+from motore_c import ErroreC, MotoreC
 import json
 import re
 
@@ -28,6 +30,25 @@ def _separa(buffer, fine=False):
 async def frammenti(model, messages):
     if model is None or model.cloud:
         raise ValueError('Serve un modello locale.')
+    if isinstance(model,MotoreC):
+        pending = ''
+        emesso = False
+        try:
+            async with aclosing(model.dialogo(messages)) as token:
+                async for part in token:
+                    pending += part
+                    for sentence in _separa(pending):
+                        pending = pending[pending.index(sentence) + len(sentence):].lstrip()
+                        emesso = True
+                        yield sentence
+            for sentence in _separa(pending,True):
+                yield sentence
+            return
+        except ErroreC:
+            # Una risposta già ascoltata non si riproduce da capo su un altro motore.
+            if emesso or model.supporto is None:
+                raise
+            model = await model.secondo('Supporto conversazione')
     await model.open()
     req = dict(model=model.nome, messages=messages, temperature=0.25, stream=True, max_tokens=260)
     async with model._http.post(model._url, headers=model._autorizzazione(), json=req,
@@ -94,23 +115,24 @@ class Dialogo:
         try:
             if model is None or model.cloud:
                 raise ValueError()
-            prompt = ('Classifica la frase italiana detta a un assistente. Rispondi solo in JSON. '
-                      'Usa {"tipo":"pc"} se vuole compiere un’operazione, fare una ricerca, '
-                      'agire su un’app o leggere lo schermo. Per domande generali, dialogo '
-                      'o dubbio usa {"tipo":"chat"}. Non impartire comandi. Frase: ' +
-                      json.dumps(text, ensure_ascii=False))
-            choice = json.loads(await model.call('testo', prompt, 48, True))
-            if rev != self.rev:
-                return
-            if choice == {'tipo': 'pc'}:
-                self.pairs.clear()
-                await execute(text)
-                return
-            if choice != {'tipo': 'chat'}:
-                raise ValueError()
-            if solo_intento:
-                await self.emit('dialogoNativo', 'Conversazione con il modello vocale del PC.')
-                return
+            if execute is not None:
+                prompt = ('Classifica la frase italiana detta a un assistente. Rispondi solo in JSON. '
+                          'Usa {"tipo":"pc"} se vuole compiere un’operazione, fare una ricerca, '
+                          'agire su un’app o leggere lo schermo. Per domande generali, dialogo '
+                          'o dubbio usa {"tipo":"chat"}. Non impartire comandi. Frase: ' +
+                          json.dumps(text, ensure_ascii=False))
+                choice = json.loads(await model.call('testo', prompt, 48, True))
+                if rev != self.rev:
+                    return
+                if choice == {'tipo': 'pc'}:
+                    self.pairs.clear()
+                    await execute(text)
+                    return
+                if choice != {'tipo': 'chat'}:
+                    raise ValueError()
+                if solo_intento:
+                    await self.emit('dialogoNativo', 'Conversazione con il modello vocale del PC.')
+                    return
             messages = [dict(role='system', content=(
                 'Sei Jarvis, un assistente vocale. Rispondi in italiano con frasi brevi e naturali, '
                 'al massimo quattro frasi e senza Markdown. In questa conversazione non hai strumenti '
@@ -119,18 +141,22 @@ class Dialogo:
                 messages.extend((dict(role='user', content=q), dict(role='assistant', content=a)))
             messages.append(dict(role='user', content=text))
             reply = []
-            async for phrase in frammenti(model, messages):
-                if rev != self.rev:
-                    return
-                reply.append(phrase)
-                if len(reply) > 30 or sum(map(len, reply)) > 1700:
-                    raise ValueError()
-                await self.emit('frammento', phrase, primo=len(reply)==1)
+            async with aclosing(frammenti(model,messages)) as parole:
+                async for phrase in parole:
+                    if rev != self.rev:
+                        return
+                    reply.append(phrase)
+                    if len(reply) > 30 or sum(map(len, reply)) > 1700:
+                        raise ValueError()
+                    await self.emit('frammento', phrase, primo=len(reply)==1)
             if not reply:
                 raise ValueError()
             if rev == self.rev:
                 self.pairs = (self.pairs + [(text, ' '.join(reply))])[-4:]
                 await self.emit('fineDialogo', ' '.join(reply))
+        except ErroreC as e:
+            if rev == self.rev:
+                await self.emit('errorePC',str(e))
         except (ValueError, OSError, RuntimeError, TypeError, KeyError, aiohttp.ClientError, asyncio.TimeoutError):
             if rev == self.rev:
                 await self.emit('errorePC', 'Il modello locale non risponde. Controlla il server e il modello scelto.')

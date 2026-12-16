@@ -1,6 +1,11 @@
 # Inferenza locale per Jarvis
 
-Questo componente sperimentale in C11 mantiene un modello GGUF in memoria. Più richieste indipendenti possono usare le stesse istruzioni e produrre risposte separate. Il processo comunica su stdin e stdout. Non apre porte e non salva conversazioni. Si avvia a parte e non sostituisce il fornitore della Plancia.
+Sono disponibili due motori con lo stesso protocollo per il client Jarvis. L'app permette di scegliere il modello locale dall'[interfaccia di Jarvis](../README.md).
+
+- [Jarvis HIP per AMD](AMD.md) implementa direttamente Qwen4 su Radeon 8060S con un flusso di testo alla volta. Include un'API locale facoltativa e misure in sessione singola.
+- Il motore C11 descritto qui sotto mantiene un modello GGUF in memoria e serve anche più richieste indipendenti in parallelo. I processi a riga di comando comunicano su stdin e stdout senza aprire porte o salvare conversazioni.
+
+## Motore C11 con Vulkan
 
 Il codice gestisce i gruppi, la cache dei prefissi, il campionamento greedy e le misure. I calcoli del modello, lo stato ricorrente, la memoria KV e i kernel Vulkan provengono da [llama.cpp](https://github.com/ggml-org/llama.cpp). Ispirazioni per il progetto
 

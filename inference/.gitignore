@@ -1,5 +1,8 @@
 /engine
 /resident
+/jarvis-hip
+/test_amd
+/test_tokenizer
 *.gguf
 *.partial
 /build/

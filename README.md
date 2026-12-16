@@ -6,9 +6,28 @@ Assistente sperimentale per Windows. Scrivi o detta un obiettivo in italiano, se
 
 *Jarvis Desktop in Edge con Gemma 3 12B disponibile sul PC. Le opzioni mostrate sono state selezionate per la prova.*
 
-## Motore C sperimentale
+## Motori di inferenza locali
 
-[Inferenza locale, cache e prove su Windows e AMD](inference/README.md). Il componente è separato dall’app e può essere provato con modelli GGUF ChatML compatibili.
+Per Linux su Radeon 8060S è disponibile [Jarvis HIP per Qwen4](inference/AMD.md), con kernel AMD, cache del prefisso, client Python e API locale per le chat. Consulta le [misure in sessione singola](inference/AMD.md#misure-in-sessione-singola) prima di scegliere il motore.
+
+### Motore C sperimentale per Windows
+
+Il motore C può rispondere direttamente nell’app con un modello GGUF che usa ChatML semplice. Consulta [compilazione e prove su Windows e AMD](inference/README.md). Il binario, le librerie e i pesi vanno preparati separatamente.
+
+Imposta i due percorsi assoluti nella stessa finestra di PowerShell in cui avvii Jarvis. Sostituisci i percorsi di esempio con quelli dei file locali di provenienza verificata.
+
+```powershell
+$env:JARVIS_ENGINE = 'C:\Jarvis\bin\engine.exe'
+$env:JARVIS_GGUF = 'C:\Jarvis\modelli\istruzioni.gguf'
+.\.venv\Scripts\python.exe jarvis.py
+```
+
+Scegli **Locale** e **Usa il motore C con GGUF**. L’opzione compare se entrambi i file sono disponibili. Il browser riceve solo lo stato della configurazione. Il modello si carica alla prima richiesta. Con **Testo digitato solo per conversare** puoi scrivere «Perché vediamo le aurore polari?» e seguire le frasi in arrivo anche senza microfono. In questa modalità le risposte restano nel dialogo. Per un obiettivo sul PC togli la spunta. La voce continua a distinguere conversazione e richieste sul PC.
+
+- Il processo gestisce una richiesta per volta con una finestra di 512 token complessivi, inclusi fino a 96 token di risposta. I messaggi di conversazione vengono inviati in ordine su una sola riga. Sopra 1.100 byte di testo formattato Jarvis evita di avviare il calcolo. Per richieste più brevi il limite effettivo dipende dal tokenizer del modello.
+- **Autorizzo il modello locale di supporto** è facoltativo e vale solo per la sessione. Se attivo, il modello locale selezionato riceve le immagini autorizzate e, in caso di errore o spazio insufficiente, la richiesta integra. I piani per il desktop spesso superano lo spazio disponibile. Senza supporto Jarvis segnala il limite e lascia disattivata la condivisione video. Nessuna richiesta passa a OpenAI.
+- Ogni decisione strutturata richiede una risposta completa e JSON valido. Se il motore si interrompe durante una frase già mostrata, Jarvis segnala l’interruzione senza ricominciare con un altro modello. **Interrompi attività** annulla la risposta in corso. Se sta generando, Jarvis chiude il processo e lo riapre alla richiesta seguente. **Stop** chiude anche la sessione.
+- Il motore genera testo. Il riconoscimento vocale e la riproduzione audio restano separati. Per le prove simulate esegui `python -B -m unittest test_motore_c` e `node test_motore_c.cjs`.
 
 ## Prima prova
 
