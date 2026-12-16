@@ -20,16 +20,18 @@ def line(text):
 class Resident:
     """Group requests received in the same event loop tick. No server, no disk cache."""
     def __init__(self, engine, model, system, *, lanes=4, ctx=2048, tokens=128,
-                 gpu=False, lazy=False, int8=False, timeout=120):
+                 gpu=False, lazy=False, int8=False, mtp=False, timeout=120):
         if not (1 <= lanes <= 128 and 128 <= ctx <= 131072 and (lanes+1)*ctx <= 262144
                 and 1 <= tokens < ctx and tokens <= 8192 and timeout > 0):
             raise ValueError('invalid budget')
         self.system = line(system)
         self.args = [str(Path(engine).resolve()), str(Path(model).resolve()), '--variable',
                      '--lanes', str(lanes), '--ctx', str(ctx), '--tokens', str(tokens)]
+        if (int8 or mtp) and lanes != 1:
+            raise ValueError('HIP requires one lane')
+        if mtp:
+            self.args.append('--mtp')
         if int8:
-            if lanes != 1:
-                raise ValueError('HIP requires one lane')
             self.args.append('--int8')
         if gpu:
             self.args.append('--gpu-sample')

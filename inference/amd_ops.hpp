@@ -12,10 +12,11 @@ using Byte = unsigned char;
 #define HIP(call) do { hipError_t err_ = (call); if(err_!=hipSuccess) throw std::runtime_error(std::string(#call)+" "+hipGetErrorString(err_)); } while(0)
 namespace rdna {
 enum { F32=0, F16=1, Q8=8, Q4K=12, Q5K=13, Q6K=14, IQNL=20, IQXS=23, BF16=30 };
-constexpr int H=2048, N=4*H, A=4096, V=248320, MAXCTX=512;
+constexpr int H=2048, N=4*H, A=4096, V=248320, MAXCTX=1024;
+constexpr int REC=9*N+30*(A*128+3*N);
 // Scratch stride for neighboring positions in a single prompt.
 constexpr int STRIDE=9*H, BLOCK=16;
-struct Step { int pos,id; Byte ple[16*72]; };
+struct Step { int pos,id; Byte ple[16*256]; };
 struct Pick { float score; int id; };
 struct Routes { int index[8]; float coeff[8]; };
 __device__ __constant__ int8_t levels[16]={-127,-104,-83,-65,-49,-35,-22,-10,1,13,25,38,53,69,89,113};
@@ -135,12 +136,12 @@ __global__ void combineExperts(float* h,const float* y,const Routes* rt,const fl
     for(int k=0;k<8;k++)v=fmaf(y[k*H+i],rt->coeff[k],v);
     for(int k=0;k<4;k++)h[k*H+i]+=2*sig(inject[k])*v;
 }
-__global__ void embed(const Byte *words,const Step *p,float *h,float *e) {
+template<int EMB,int PLE> __global__ void embed(const Byte *words,const Step *p,float *h,float *e) {
     p+=blockIdx.z; h+=blockIdx.z*STRIDE; e+=blockIdx.z*STRIDE;
     int i=blockIdx.x*blockDim.x+threadIdx.x;
-    auto row=words+size_t(p->id)*bytes<Q5K>(H);
-    float v=unpack<Q5K>(row,i);
-    e[i]=unpack<IQNL>(p->ple,i);
+    auto row=words+size_t(p->id)*bytes<EMB>(H);
+    float v=unpack<EMB>(row,i);
+    e[i]=unpack<PLE>(p->ple,i);
     for(int k=0;k<4;k++)h[k*H+i]=v;
 }
 __global__ void norm4(float *out,const float *x,const float *weight){
@@ -178,13 +179,18 @@ __global__ void pleValue(float* v,const float* k,const float* q,const float* val
     float g=sig(a==0?0:copysignf(sqrtf(fmaxf(fabsf(a),1e-6f)),a));
     for(int j=i;j<i+H;j+=256)v[j]=val[j%H]*g;
 }
-__global__ void pleConv(float* h,const float* v,const float* norm,float* hist,const __half *w,const Step* p,int count) {
+template<int TYPE> DEV float convWeight(const uint16_t *w,int i){
+    if constexpr(TYPE==BF16)return __uint_as_float(unsigned(w[i])<<16);
+    return __half2float(reinterpret_cast<const __half*>(w)[i]);
+}
+template<int TYPE> __global__ void pleConv(float* h,const float* v,const float* norm,float* hist,const uint16_t *w,const Step* p,int count,float* save) {
     for(int t=0;t<count;t++){
         int i=blockIdx.x*blockDim.x+threadIdx.x;
         int slot=p->pos%9;
-        float x=norm[i],r=__half2float(w[i*4+3])*x;
-        for(int j=0;j<3;j++)r+=hist[((slot+3*j)%9)*N+i]*__half2float(w[4*i+j]);
+        float x=norm[i],r=convWeight<TYPE>(w,i*4+3)*x;
+        for(int j=0;j<3;j++)r+=hist[((slot+3*j)%9)*N+i]*convWeight<TYPE>(w,4*i+j);
         hist[slot*N+i]=x;
+        if(save&&t<3)for(int j=0;j<9;j++)save[REC*t+j*N+i]=hist[j*N+i];
         h[i]+=v[i]+swish(r);
         if(t+1<count){ h+=STRIDE; v+=STRIDE; norm+=STRIDE; p+=1; }
     }
@@ -218,7 +224,7 @@ DEV int dp(int a,int b,int c){
 }
 template<int IN,bool DOT> __global__ void mat8(const Byte *weights,const float* x,
                                                const Quant *q,float *y,int rows){
-    x+=blockIdx.z*STRIDE; q+=blockIdx.z*8; y+=blockIdx.z*STRIDE;
+    x+=blockIdx.z*STRIDE; q+=blockIdx.z*8; y+=blockIdx.z*(rows==V?V:STRIDE);
     int r=blockIdx.x*4+threadIdx.x/32,l=threadIdx.x&31;
     if(r>=rows)return;
     auto d=reinterpret_cast<const __half*>(weights)+size_t(r)*(IN/32);
@@ -248,12 +254,16 @@ template<int IN,bool DOT> __global__ void mat8(const Byte *weights,const float* 
 
 // Linear attention. Each wave updates a column of the 128x128 delta state.
 __global__ void temporal(float* a,float *history,const float *w,const float *ba,
-                         const float *decay,const float *bias,float *params,int count) {
+                         const float *decay,const float *bias,float *params,int count,float* save) {
     for(int t=0;t<count;t++){
         int i=blockDim.x*blockIdx.x+threadIdx.x;
         float x0=history[i],x1=history[i+N],x2=history[i+N*2],x3=a[i];
         float u=swish(x0*w[i*4]+x1*w[i*4+1]+x2*w[i*4+2]+x3*w[i*4+3]);
         history[i]=x1;history[i+N]=x2;history[i+N*2]=x3;
+        if(save&&t<3){
+            float *slot=save+REC*t;
+            slot[i]=x1;slot[N+i]=x2;slot[2*N+i]=x3;
+        }
         if(i<A)u/=fmaxf(sqrtf(reduce<128>(u*u)),1e-6f);
         a[i]=u;
         if(i<32){
@@ -264,18 +274,20 @@ __global__ void temporal(float* a,float *history,const float *w,const float *ba,
         if(t+1<count){ a+=STRIDE; ba+=STRIDE; params+=STRIDE; }
     }
 }
-__global__ void delta(float *s,const float* a,const float* params,float* out,int count) {
+__global__ void delta(float *s,const float* a,const float* params,float* out,int count,float* save) {
+    int col=blockIdx.x*4+threadIdx.x/32,h=col/128,l=threadIdx.x&31;
+    float state[4];
+    #pragma unroll
+    for(int j=0;j<4;j++)state[j]=s[col*128+j*32+l];
     for(int t=0;t<count;t++){
-        int col=blockIdx.x*4+threadIdx.x/32,h=col/128,l=threadIdx.x&31;
         const float* q=a+(h%16)*128;
         const float* k=q+H;
         float d=params[h+32];
-        float state[4],r=0;
+        float r=0;
         #pragma unroll
         for(int j=0;j<4;j++) {
-            int i=j*32+l;
-            state[j]=s[col*128+i]*d;
-            r+=state[j]*k[i];
+            state[j]*=d;
+            r+=state[j]*k[j*32+l];
         }
         float residual=(a[A+col]-sum32(r))*params[h];
         float y=0;
@@ -283,13 +295,16 @@ __global__ void delta(float *s,const float* a,const float* params,float* out,int
         for(int j=0;j<4;j++) {
             int i=j*32+l;
             float f=fmaf(k[i],residual,state[j]);
-            s[col*128+i]=f;
+            state[j]=f;
+            if(save&&t<3)save[REC*t+col*128+i]=f;
             y+=f*q[i];
         }
         y=sum32(y);
         if(!l)out[col]=y*rsqrtf(128.f);
         if(t+1<count){ a+=STRIDE; params+=STRIDE; out+=STRIDE; }
     }
+    #pragma unroll
+    for(int j=0;j<4;j++)s[col*128+j*32+l]=state[j];
 }
 __global__ void headGate(float *out,const float* z,const float* weight) {
     out+=blockIdx.z*STRIDE; z+=blockIdx.z*STRIDE;
@@ -351,6 +366,7 @@ __global__ void attend(float* out,const float *q,const float* mem,const float *s
     out[h*256+l]=v*sig(q[h*512+256+l])/den;
 }
 __global__ void maxima(const float* logits,Pick* result){
+    logits+=blockIdx.z*V;result+=blockIdx.z*256;
     int t=threadIdx.x;
     int start=blockIdx.x*1024;
     Pick r={-INFINITY,V};
@@ -369,10 +385,11 @@ __global__ void maxima(const float* logits,Pick* result){
         if(!t)result[blockIdx.x]=x;
     }
 }
-__global__ void winner(Pick* result){
+__global__ void winner(Pick* result,int entries=V){
+    result+=blockIdx.z*256;
     int t=threadIdx.x;
     __shared__ Pick a[8];
-    Pick x=t<(V+1023)/1024?result[t]:Pick{-INFINITY,V};
+    Pick x=t<(entries+1023)/1024?result[t]:Pick{-INFINITY,V};
     x=best32(x);
     if(!(t&31))a[t>>5]=x;
     __syncthreads();
@@ -458,7 +475,7 @@ __global__ void quantRoutes(Quant *tmp,const float* x) {
     if(!(t&7))tmp->scale[t/8]=top/127.f;
 }
 // Eight routed experts run in one launch. The ninth is the shared Q8 projection.
-template<int T,bool DOWN> __global__ void experts(const Byte* w,const Byte* up,const Byte* sw,
+template<int T,bool DOWN,int SHARED=Q8> __global__ void experts(const Byte* w,const Byte* up,const Byte* sw,
            const Byte* su,const float* x,float* y,const Routes* routes,const Quant* quant) {
     x+=blockIdx.z*STRIDE; y+=blockIdx.z*STRIDE; routes+=blockIdx.z;
     if(quant)quant+=blockIdx.z*8;
@@ -467,8 +484,8 @@ template<int T,bool DOWN> __global__ void experts(const Byte* w,const Byte* up,c
     auto input=x+(DOWN?k*n:0);
     float v=0;
     if(k==8){
-        v=dot<Q8>(sw+r*bytes<Q8>(n),input,n);
-        if constexpr(!DOWN)v=swish(v)*dot<Q8>(su+r*bytes<Q8>(n),input,n);
+        v=dot<SHARED>(sw+r*bytes<SHARED>(n),input,n);
+        if constexpr(!DOWN)v=swish(v)*dot<SHARED>(su+r*bytes<SHARED>(n),input,n);
     }else{
         int off=(routes->index[k]*rows+r)*bytes<T>(n);
         v=quant?kprod<T>(w+off,quant+(DOWN?k:0),n):dot<T>(w+off,input,n);
@@ -533,7 +550,104 @@ template<int IN> __global__ void fourQ8(const Byte *weights,const Quant *q,float
     #pragma unroll
     for(int p=0;p<4;p++){
         float value=sum32(total[p]);
-        if(!l)y[STRIDE*(first+p)+r]=value;
+        if(!l)y[(rows==V?V:STRIDE)*(first+p)+r]=value;
+    }
+}
+}
+namespace rdna {
+// Draft-only inputs. A proposal combines the previous trunk activation (or
+// the previous draft activation) with the embedding of the last known ID.
+constexpr int SHORTLIST=32768;
+__global__ void saveTrunk(const float* h,float* history,const Step* steps){
+    int i=blockIdx.x*256+threadIdx.x;
+    history[steps[blockIdx.z].pos*N+i]=h[blockIdx.z*STRIDE+i];
+}
+__global__ void draftInput(float* dst,const float* history,const float* dh,
+                           const Byte* words,const Step* steps,const float* en,
+                           const float* hn,bool chained){
+    int b=blockIdx.z,i=threadIdx.x;
+    const auto &s=steps[b];
+    auto e=words+size_t(s.id)*bytes<Q5K>(H);
+    auto h=chained?dh:history+s.pos*N;
+    dst+=b*STRIDE;
+    // One normalization of the whole N-dimensional residual, one of the embedding.
+    if(!blockIdx.x){
+        float ss=0;
+        for(int j=i;j<N;j+=256)ss+=h[j]*h[j];
+        float inv=rsqrtf(reduce<256>(ss)/N+1e-6f);
+        for(int j=i;j<N;j+=256)dst[(j/H)*2*H+H+j%H]=h[j]*inv*hn[j];
+    }else{
+        float ss=0;
+        float z[8];
+        for(int k=0;k<8;k++){
+            z[k]=unpack<Q5K>(e,i+256*k);
+            ss+=z[k]*z[k];
+        }
+        float inv=rsqrtf(reduce<256>(ss)/H+1e-6f);
+        for(int j=i;j<H;j+=256){
+            float v=z[j/256]*inv*en[j];
+            for(int k=0;k<4;k++)dst[k*2*H+j]=v;
+        }
+    }
+}
+__global__ void draftEH(const Byte* w,const float* in,float* dst){
+    int r=blockIdx.x*4+threadIdx.x/32, stream=blockIdx.y;
+    float y=dot<Q5K>(w+size_t(r)*bytes<Q5K>(2*H),in+blockIdx.z*STRIDE+stream*2*H,2*H);
+    if(!(threadIdx.x&31))dst[blockIdx.z*STRIDE+stream*H+r]=y;
+}
+__global__ void draftMove(const Byte* w,const Quant *input,float *y,int width){
+    int r=blockIdx.x*4+threadIdx.x/32;
+    float v=kprod<Q5K>(w+size_t(r)*bytes<Q5K>(width),input+blockIdx.z*8,width);
+    if(!(threadIdx.x&31))y[STRIDE*blockIdx.z+r]=v;
+}
+} // namespace rdna
+namespace rdna {
+// Share both projections of the residual mixer across four positions.
+// Reductions use the same lane order as splitHC and mat8<256,false>.
+__global__ void fourDown(const Byte* weights,const Quant *q,float *y,int rows) {
+    auto d=reinterpret_cast<const __half*>(weights)+blockIdx.x*256;
+    auto packed=reinterpret_cast<const int4*>(weights+size_t(rows)*512)+blockIdx.x*512;
+    float total[4]{};
+    int base=4*blockIdx.z;
+    for(int j=threadIdx.x;j<512;j+=256) {
+        int4 a=packed[j];
+        float w=__half2float(d[j/2]);
+        #pragma unroll
+        for(int p=0;p<4;p++){
+            auto u=q+8*(base+p);
+            int4 b=reinterpret_cast<const int4*>(u->data)[j];
+            int v=dp(a.w,b.w,dp(a.z,b.z,dp(a.y,b.y,dp(a.x,b.x,0))));
+            total[p]+=v*(w*u->scale[j/2]);
+        }
+    }
+    #pragma unroll
+    for(int p=0;p<4;p++){
+        float v=reduce<256>(total[p])*.25f;
+        if(!threadIdx.x)y[(base+p)*STRIDE+blockIdx.x]=blockIdx.x<256?swish(v):v;
+    }
+}
+__global__ void fourUp(const Byte* weights,const float* x,float* y,int rows){
+    int r=blockIdx.x*4+threadIdx.x/32,l=threadIdx.x&31;
+    auto d=reinterpret_cast<const __half*>(weights)+r*8;
+    auto packed=reinterpret_cast<const int*>(weights+rows*16)+r*64;
+    int base=4*blockIdx.z;
+    float total[4]{};
+    #pragma unroll
+    for(int j=l;j<64;j+=32){
+        int a=packed[j];
+        float w=__half2float(d[j/8]);
+        #pragma unroll
+        for(int p=0;p<4;p++){
+            float4 b=reinterpret_cast<const float4*>(x+(base+p)*STRIDE)[j];
+            float v=float(int8_t(a))*b.x+float(int8_t(a>>8))*b.y+
+                    float(int8_t(a>>16))*b.z+float(a>>24)*b.w;
+            total[p]+=v*w;
+        }
+    }
+    #pragma unroll
+    for(int p=0;p<4;p++){
+        float v=sum32(total[p]);
+        if(!l)y[(base+p)*STRIDE+r]=v;
     }
 }
 }

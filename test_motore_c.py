@@ -70,13 +70,14 @@ class Motore(unittest.IsolatedAsyncioTestCase):
         self.inputs,self.risposte,self.processi = [],[],[]
         self.started = A.Event()
         self.emit = AsyncMock()
-        self.enterContext(patch.dict(os.environ,{'JARVIS_ENGINE':'simulato','JARVIS_GGUF':'simulato','JARVIS_AMD_INT8':''}))
+        self.enterContext(patch.dict(os.environ,{'JARVIS_ENGINE':'simulato','JARVIS_GGUF':'simulato','JARVIS_AMD_INT8':'','JARVIS_AMD_MTP':''}))
         self.exe,self.gguf = Path('bin/engine.exe').resolve(),Path('privato.gguf').resolve()
         self.enterContext(patch('motore_c.percorsi',return_value=(self.exe,self.gguf)))
-        self.hip = False
+        self.hip = self.mtp = False
         async def nuovo(*args,**opt):
             self.assertEqual(args,(str(self.exe),str(self.gguf),'--variable','--lanes','1',
-                                   '--ctx','512','--tokens','96')+(('--int8',) if self.hip else ()))
+                                   '--ctx','512','--tokens','96')+(('--mtp',) if self.mtp else ())+
+                                   (('--int8',) if self.hip else ()))
             self.assertNotIn('shell',opt)
             self.processi.append(Processo(self))
             if self.hip:
@@ -96,6 +97,12 @@ class Motore(unittest.IsolatedAsyncioTestCase):
         s = Session(SimpleNamespace(closed=False,send_json=AsyncMock()))
         self.addAsyncCleanup(s.stop)
         return s
+
+    async def test_mtp_separato_da_int8(self):
+        self.mtp = True
+        os.environ['JARVIS_AMD_MTP'] = '1'
+        self.risposte.append('Sì.')
+        self.assertEqual(await self.m.call('testo','Due più due fa quattro?'),'Sì.')
 
     async def test_hip_int8_esplicito(self):
         self.hip = True

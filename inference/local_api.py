@@ -50,9 +50,11 @@ def request_line(data):
 
 
 class Worker:
-    def __init__(self, engine, gguf, int8):
+    def __init__(self, engine, gguf, int8, *, mtp=False):
         self.args = [str(Path(engine).resolve()), str(Path(gguf).resolve()),
                      '--chat', '--ctx', '512', '--tokens', '256']
+        if mtp:
+            self.args.append('--mtp')
         if int8:
             self.args.append('--int8')
         self.p = None
@@ -206,9 +208,10 @@ if __name__ == '__main__':
     parser.add_argument('engine')
     parser.add_argument('gguf')
     parser.add_argument('--int8', action='store_true')
+    parser.add_argument('--mtp', action='store_true')
     parser.add_argument('--port', type=int, default=8745)
     options = parser.parse_args()
     key = os.getenv('JARVIS_LOCAL_KEY', '')
-    app = application(Worker(options.engine, options.gguf, options.int8), key)
+    app = application(Worker(options.engine, options.gguf, options.int8, mtp=options.mtp), key)
     web.run_app(app, host='127.0.0.1', port=options.port, handler_cancellation=True,
                 access_log=None, print=None)

@@ -2,6 +2,7 @@
 /resident
 /jarvis-hip
 /test_amd
+/test_bf16
 /test_tokenizer
 *.gguf
 *.partial

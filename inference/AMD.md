@@ -4,20 +4,61 @@ Questo motore sperimentale genera testo con [Qwen4-35B-A3B](https://huggingface.
 
 **Quando usarlo**. Per sperimentare con i kernel su Linux e con richieste brevi. Nelle prove qui sotto il motore Vulkan era ancora più veloce e rispondeva meglio al test in italiano. Il modello predefinito dell'app resta selezionabile.
 
+## Previsione di più token nel motore HIP
+
+Per provare la previsione MTP passa `--mtp` al binario o a `local_api.py`, oppure `mtp=True` a `Resident`. L'adattatore di Jarvis accetta `JARVIS_AMD_MTP=1`. Usa questa opzione solo sul binario HIP e sul GGUF Q4 con lo strato `blk.40.nextn`. Il percorso diretto resta il predefinito. Dalla riga di comando puoi usare fino a 1.024 token di contesto. Il valore predefinito e il limite HTTP restano 512.
+
+L'idea di limitare il vocabolario della sola previsione viene dalla [prova di sudoingX sulla Radeon 8060S](https://github.com/sudoingX/qwen4-35b-mtp/blob/master/strix-halo/README.md). Qui lo strato MTP riceve lo stato del modello e l'ultimo token. Propone tre token tra i primi 32.768 ID. Il modello principale valuta quattro posizioni in blocco con tutte le 248.320 voci. Alla prima divergenza emette la scelta del modello principale e ripristina lo stato ricorrente e delle convoluzioni al punto corretto. L'attenzione causale ignora le posizioni scartate. Se la prima proposta viene respinta, il motore attende tre passi prima di riprovare. Dopo almeno 15 proposte, se ne accetta meno di un terzo, continua in modalità diretta fino alla fine della risposta.
+
+```sh
+python3 bench_mtp.py ./jarvis-hip "$MODEL" --int8 --task code
+python3 bench_mtp.py ./jarvis-hip "$MODEL" --int8 --task text
+python3 bench_mtp.py ./jarvis-hip "$MODEL" --int8 --task quality
+python3 bench_mtp.py ./jarvis-hip "$MODEL" --task code
+python3 bench_mtp.py ./jarvis-hip "$MODEL" --task quality
+```
+
+[Misure per caso](native_mtp.csv) su Ryzen AI Max+ 395 e Radeon 8060S. Un processo alla volta e una sessione, GGUF UD-Q4_K_M, 1.024 token di contesto, scelta greedy. I valori sono token/s durante la generazione dopo il primo token. I test confrontano ID, testo in byte e fine della generazione. `--trace-ids` scrive gli ID su stderr e va usato solo per dati di prova. Il benchmark da terminale non imposta limiti termici. Sul banco abbiamo controllato i sensori separatamente e arrestato una prova a 81 °C. Per le ripetizioni abbiamo aggiunto pause al caricamento da 72 °C fino a meno di 65 °C.
+
+| Caso | Attivazioni del modello principale | Diretto | MTP | Token emessi |
+| --- | --- | ---: | ---: | ---: |
+| Funzione Python is_prime | INT8 | 40,10 | 47,98 | 165 |
+| Funzione Python is_prime | Virgola mobile | 28,03 | 27,06 | 145 |
+| Aurore polari | INT8 | 40,20 | 38,75 | 96 |
+| Racconto sulla biblioteca | INT8 | 40,01 | 38,26 | 96 |
+| Elenco di numeri | INT8 | 41,64 | 70,77 | 96 |
+
+In tutti i 31 confronti appaiati la previsione ha conservato il risultato del relativo percorso diretto. Sono 18 richieste con `--int8` e 13 ripetute senza. Le due modalità di calcolo hanno dato entrambe 10/12 nel piccolo test in italiano. Hanno prodotto risposte diverse sul codice. Togliere `--int8` mantiene i pesi Q4. Il confronto non dimostra l'equivalenza con il modello originale. Il calcolo della proposta usa approssimazioni anche quando il modello principale usa attivazioni in virgola mobile. Nel CSV, `it` e `fp` sono i test in italiano rispettivamente con e senza `--int8`, `code` e `fpprime` le corrispondenti prove su Python. I primi due casi di `text` sono controlli brevi. Per una risposta di un solo token manca un intervallo da misurare e il valore è 0.
+
+Il riferimento pubblicato di **102,9 token/s** usa una versione modificata di Vulkan, Q8_0, quattro proposte, contesto 131.072 e la mediana di tre esecuzioni dopo riscaldamento. Sullo stesso prompt utente, in due prove separate con llama-server Vulkan, il nostro Q4, contesto 1.024 e due proposte, abbiamo letto 81,62 e 84,52 token/s dal server, con 512 token generati. Formattazione della chat, output, compilazione e impostazioni differiscono. I dati del server vanno tenuti separati dalle misure HIP.
+
+## Pesi BF16 sperimentali
+
+Il [GGUF BF16 a tre file](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/main/BF16) occupa circa 113 GB. La [tabella degli n-grammi](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/blob/main/engram/README.md) da 40,96 GB resta mappata sul disco. Dalle intestazioni abbiamo stimato circa 65,3 GiB per i pesi del percorso testuale caricati sulla GPU. La build richiede almeno 69 GiB liberi prima dell'avvio e rifiuta `--int8` e `--mtp` su questo formato. Il lettore riconosce BF16 dal tensore di uscita. I calcoli usano valori convertiti in virgola mobile.
+
+Abbiamo verificato embedding, lettura della tabella, convoluzione e 128 proiezioni contro un riferimento CPU. Per le proiezioni lo scarto assoluto massimo sul campione reale è stato 7,92 × 10⁻⁸. Restano da verificare il caricamento completo e la generazione BF16. Mancano ancora misure di qualità e di velocità in questa modalità.
+
+```sh
+hipcc --offload-arch=gfx1151 -std=c++17 -O3 -ffp-contract=fast test_bf16.hip -o test_bf16
+./test_bf16
+```
+
+Senza argomenti il test usa valori sintetici. Il file di campioni facoltativo contiene valori BF16 little-endian consecutivi senza intestazione, in quest'ordine. Le prime 128 righe dell'embedding di ampiezza 2.048, 2.048 valori della tabella PLE, 4 × 8.192 valori della convoluzione e 128 righe di ampiezza 2.048 della matrice di ingresso del gate degli esperti. I dati del modello restano esterni al repository.
+
 ## Cosa implementa
 
-- `gguf.hpp` legge i due file GGUF v3 in sola lettura. `tokenizer.hpp` esegue BPE e la conversione da e verso i byte con il vocabolario del modello.
+- `gguf.hpp` legge le parti del GGUF v3 in sola lettura. `tokenizer.hpp` esegue BPE e la conversione da e verso i byte con il vocabolario del modello.
 - `amd.hip` gestisce i tensori, la memoria, le sequenze di operazioni HIP Graph e la cache del prefisso di sistema. Conserva uno stato ricorrente e la memoria di attenzione per quel prefisso. Ogni richiesta genera nuovamente il testo. Un cambio di istruzioni ricostruisce il prefisso.
-- Il motore elabora il testo in ingresso in gruppi di 16, 4 o 1 token della stessa richiesta. Il kernel `fourQ8` legge una porzione dei pesi per quattro posizioni alla volta. Le convoluzioni temporali e lo stato ricorrente avanzano in ordine e l'attenzione resta causale. Il percorso `--serial` usa un token alla volta.
-- Quattro copie dello stato sulla GPU consentono di riprendere da un prefisso già calcolato. Il confronto richiede la corrispondenza esatta di tutti gli ID dei token precedenti. Il motore scarta la copia meno usata di recente e invalida tutte le copie se cambia il sistema. Le copie occupano in totale fino a 332,375 MiB e vivono nel processo del singolo utente. Per disattivarle usa `--no-checkpoints`.
-- `amd_ops.hpp` contiene i kernel. La rete usa quattro flussi residui, 30 strati ricorrenti e 10 di attenzione causale. Il router sceglie otto esperti e usa anche quello condiviso. La tabella degli n-grammi IQ4_NL rimane mappata dal file. Per ogni token vengono lette le 16 righe necessarie.
+- Il motore elabora il testo in ingresso in gruppi di 16, 4 o 1 token della stessa richiesta. Il kernel `fourQ8` legge una porzione dei pesi per quattro posizioni alla volta. Le convoluzioni temporali e lo stato ricorrente avanzano in ordine e l'attenzione resta causale. Il percorso `--serial` usa un token alla volta per l'ingresso.
+- Quattro copie dello stato sulla GPU consentono di riprendere da un prefisso già calcolato. Il confronto richiede la corrispondenza esatta di tutti gli ID dei token precedenti. Il motore scarta la copia meno usata di recente e invalida tutte le copie se cambia il sistema. Le copie occupano in totale fino a 412,375 MiB con la capacità di 1.024 token (540,375 MiB con MTP) e vivono nel processo del singolo utente. Per disattivarle usa `--no-checkpoints`.
+- `amd_ops.hpp` contiene i kernel. La rete usa quattro flussi residui, 30 strati ricorrenti e 10 di attenzione causale. Il router sceglie otto esperti e usa anche quello condiviso. La tabella degli n-grammi IQ4_NL o BF16 rimane mappata dal file. Per ogni token vengono lette le 16 righe necessarie.
 - `--int8` quantizza gruppi di 32 attivazioni ed esegue prodotti scalari su byte con le istruzioni AMD. Riordina i pesi Q8 in memoria, separando scale e valori. La quantizzazione e l'ordine delle somme possono cambiare le risposte. Per confrontare i calcoli con attivazioni in virgola mobile togli l'opzione. Con `--eager` si possono studiare i singoli lanci dei kernel.
 
 Il calcolo è scritto in C++17 e HIP. Il binario usa il runtime ROCm e PCRE2 a 8 bit. Non richiede libllama, ggml o PyTorch. I pesi preaddestrati sono esterni. Per il disegno abbiamo studiato l'architettura Qwen4, [l'implementazione di riferimento](https://github.com/ggml-org/llama.cpp/blob/8e821c7292c94a291e9b8e8ae4b4bf0debcb0e5b/src/models/qwen4exp.cpp), il caricamento selettivo di [ds4](https://github.com/antirez/ds4) e le misure di riuso in [kimi-k3-in-c](https://github.com/FareedKhan-dev/kimi-k3-in-c).
 
 ## Requisiti e avvio
 
-La configurazione provata è Linux x86-64, Radeon 8060S `gfx1151` con wave32, Qwen4-35B-A3B UD-Q4_K_M diviso in due file, circa 32,77 GiB complessivi. Usa solo pesi da una fonte attendibile. Il layout dei tensori e le quantizzazioni sono specifici di questa variante. Il programma richiede almeno 26 GiB disponibili sul dispositivo all'avvio, oltre alla memoria di sistema per la mappatura dei file. I tensori trasferiti occupano 23.033.211.392 byte, esclusi buffer e runtime.
+La configurazione provata è Linux x86-64, Radeon 8060S `gfx1151` con wave32, Qwen4-35B-A3B UD-Q4_K_M diviso in due file, circa 32,77 GiB complessivi. Usa solo pesi da una fonte attendibile. I test di generazione completa usano questa variante. Per questo GGUF il programma richiede almeno 26 GiB disponibili sul dispositivo all'avvio, oltre alla memoria di sistema per la mappatura dei file. I tensori trasferiti occupano 23.033.211.392 byte, esclusi buffer e runtime.
 
 Con hipcc, header ROCm, PCRE2 di sviluppo e un compilatore C++17 installati, dalla cartella `inference` esegui
 
@@ -128,7 +169,7 @@ Se ogni token richiedesse una nuova lettura completa dei pesi attivi dalla RAM, 
 
 ### Confronto separato con la previsione di più token
 
-Il [risultato pubblicato da sudoingX sulla Radeon 8060S](https://github.com/sudoingX/qwen4-35b-mtp/blob/master/strix-halo/README.md) riguarda un modello Q8_0, un ramo Vulkan modificato e una prova di codice. [Basalt](https://github.com/jesdga95/basalt/blob/main/docs/models/qwen4-35b-a3b.md) usa un percorso dedicato a Blackwell. Abbiamo verificato sul nostro hardware quanto aiuta variare il numero di token proposti in anticipo dalla testa MTP. I risultati seguenti riguardano **llama-server Vulkan** con il GGUF UD-Q4_K_M. Il motore HIP qui sopra esegue soltanto il modello principale.
+Il [risultato pubblicato da sudoingX sulla Radeon 8060S](https://github.com/sudoingX/qwen4-35b-mtp/blob/master/strix-halo/README.md) riguarda un modello Q8_0, un ramo Vulkan modificato e una prova di codice. [Basalt](https://github.com/jesdga95/basalt/blob/main/docs/models/qwen4-35b-a3b.md) usa un percorso dedicato a Blackwell. Abbiamo verificato sul nostro hardware quanto aiuta variare il numero di token proposti in anticipo dalla testa MTP. I risultati seguenti riguardano **llama-server Vulkan** con il GGUF UD-Q4_K_M. Questa serie precede lo sviluppo di MTP nel motore HIP.
 
 | Massimo di token anticipati | Aurore | Biblioteca | Elenco | Mediana dei tre | Python |
 | --- | ---: | ---: | ---: | ---: | ---: |

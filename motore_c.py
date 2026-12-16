@@ -134,7 +134,8 @@ class MotoreC:
     async def _avvia(self):
         from inference.resident import Resident
         worker = Resident(*self._file,_SISTEMA,lanes=1,ctx=_CTX,tokens=_TOKEN,timeout=90,
-                          int8=os.getenv('JARVIS_AMD_INT8')=='1')
+                          int8=os.getenv('JARVIS_AMD_INT8')=='1',
+                          mtp=os.getenv('JARVIS_AMD_MTP')=='1')
         await worker.__aenter__()
         if self._closed:
             await worker.close()
