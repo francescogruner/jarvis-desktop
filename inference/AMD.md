@@ -4,9 +4,109 @@ Questo motore sperimentale genera testo con [Qwen4-35B-A3B](https://huggingface.
 
 **Quando usarlo**. Per sperimentare con i kernel su Linux e con richieste brevi. Nelle prove qui sotto il motore Vulkan era ancora più veloce e rispondeva meglio al test in italiano. Il modello predefinito dell'app resta selezionabile.
 
-## Previsione di più token nel motore HIP
+## Q8_0 e sessione singola
 
-Per provare la previsione MTP passa `--mtp` al binario o a `local_api.py`, oppure `mtp=True` a `Resident`. L'adattatore di Jarvis accetta `JARVIS_AMD_MTP=1`. Usa questa opzione solo sul binario HIP e sul GGUF Q4 con lo strato `blk.40.nextn`. Il percorso diretto resta il predefinito. Dalla riga di comando puoi usare fino a 1.024 token di contesto. Il valore predefinito e il limite HTTP restano 512.
+Oltre a UD-Q4_K_M il binario legge il [GGUF Q8_0 in due parti](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/3260a77d6f04ad2a5b227b1915b6a1d148140fad/Q8_0). Servono entrambi i file nella stessa cartella. Passa il percorso della prima parte. Per ripetere le misure verifica le impronte SHA-256 prima di avviare il motore.
+
+| Parte | Byte | SHA-256 |
+| --- | ---: | --- |
+| 00001 | 38.232.743.776 | `6c05843b3969dfe5cddd363859390cbd3c945442feee71928c03a15ac539ba04` |
+| 00002 | 21.760.487.616 | `537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e` |
+
+La tabella PLE resta mappata da disco. Il resto dei pesi del testo con lo strato di previsione occupa circa 35,57 GiB sul dispositivo. All'avvio il motore chiede almeno 39 GiB di memoria GPU libera. L'opzione `--int8` riguarda le attivazioni di alcune proiezioni. I pesi su disco restano identici. Le misure di generazione confrontano configurazioni con la stessa precisione delle attivazioni.
+
+### Misurare senza sommare le sessioni
+
+Dopo la compilazione descritta sotto, esegui su Linux con i sensori `k10temp` e `amdgpu` disponibili.
+
+```sh
+export MODEL=/percorso/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf
+python3 bench_single.py ./jarvis-hip "$MODEL" --int8 --depths 2 4 3
+```
+
+[bench_single.py](bench_single.py) riprende la domanda Python di [probe.py](https://github.com/sudoingX/qwen4-35b-mtp/blob/master/probe.py). Con `--user-only` ogni riga contiene il limite di uscita, uno spazio e il testo dell'utente. Il motore applica il formato a singolo turno del GGUF, con ragionamento alto. Il conteggio include i token di ragionamento. Il percorso ordinario di Jarvis conserva il proprio formato di dialogo breve.
+
+Per ogni configurazione il test carica un processo nuovo, invia la richiesta con limite 32 e ripete tre volte la stessa domanda con limite 512. Esclude il riscaldamento e confronta le tre uscite fra loro e con il controllo diretto, inclusi ID, byte e motivo di arresto. Il test esclude il caricamento del modello dai tempi. `median` misura gli intervalli dopo il primo token e `median_total` comprende anche l'elaborazione del prompt a modello residente. Le istruzioni possono essere in cache, le risposte vengono rigenerate. Le frequenze di CPU e GPU sono quelle di sistema.
+
+Il test attende una lettura sotto 60 °C prima di avviare ogni processo. Interroga i sensori ogni 250 ms circa e usa il valore maggiore. Sospende il caricamento a partire da 72 °C e lo riprende sotto 65 °C. Ferma il proprio processo a 80 °C o se manca un sensore. Sono scelte cautelative del banco di prova. Il binario da solo non esegue questo monitoraggio.
+
+### Ottimizzazioni disponibili
+
+- `--draft N` sceglie da una a quattro proposte. `--mtp` equivale a `--draft 3`. I kernel HIP condividono la lettura delle matrici tra due, tre, quattro o cinque posizioni del verificatore. Ogni proposta alimenta la successiva sulla GPU e il blocco torna insieme alla CPU. Il modello principale conserva l'ultima parola su ogni ID.
+- `--draft-vocab FILE` sceglie gli ID della sola testa predittiva. Il modello principale continua a confrontare tutto il vocabolario. Il binario controlla gli ID e le dimensioni, poi raccoglie le righe Q8 in una matrice separata. Il file deve avere da 1.024 a 32.768 ID distinti e una dimensione multipla di 1.024. Non sono ammessi token di controllo.
+- Le stesse opzioni sono disponibili in [local_api.py](local_api.py) e come parametri `draft` e `draft_vocab` di [Resident](resident.py). Restano disattivate all'avvio.
+
+Per costruire la lista da testo UTF-8 pubblico, esterno alle prove, usa [draft_vocab.cpp](draft_vocab.cpp). La frequenza è calcolata sui token del modello. Tieni esclusi conversazioni, dati privati, domande e risposte della valutazione.
+
+```sh
+g++ -std=c++17 -O2 draft_vocab.cpp -lpcre2-8 -o draft_vocab
+./draft_vocab "$MODEL" 16384 < corpus.txt > vocab.txt
+python3 bench_single.py ./jarvis-hip "$MODEL" --int8 --depths 2 4 --draft-vocab vocab.txt
+```
+
+### Risultati Q8_0 sulla Radeon 8060S
+
+[Misure individuali e impronte degli ID](single.csv) su Ryzen AI Max+ 395 e Radeon 8060S, Linux. Una corsia attiva, `--int8` per tutte le righe HIP. Contesto allocato di 1.024 token. Stessa richiesta di programmazione, limite 512. La generazione Q8 si è chiusa spontaneamente dopo 280 token. Il controllo diretto e i percorsi MTP hanno prodotto la stessa sequenza su questo caso.
+
+| Proposte per passo | Accettate / proposte | Prova 1 | Prova 2 | Prova 3 | Mediana token/s | Con prompt token/s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0 | – | 39,93 | 42,51 | 42,53 | 42,51 | 41,41 |
+| 1 | 118 / 129 | 52,88 | 53,87 | 58,42 | 53,87 | 51,92 |
+| 2 | 153 / 188 | 60,02 | 65,81 | 65,76 | 65,76 | 63,04 |
+| 3 | 177 / 237 | 63,01 | 67,56 | 71,75 | 67,56 | 64,32 |
+| 4 | 185 / 272 | 64,94 | 71,63 | 72,48 | 71,63 | 68,41 |
+| 2 con lista per frequenza | 164 / 190 | 62,61 | 68,90 | 69,55 | 68,90 | 65,93 |
+| 4 con lista per frequenza | 189 / 256 | 66,27 | 74,52 | 75,35 | **74,52** | 70,93 |
+
+Con quattro proposte il guadagno sulla mediana è del 68,5% sulla lista predefinita e del 75,3% con 32.768 ID selezionati per frequenza. Il picco campionato nelle prove di codice è stato di 75,875 °C, compreso il caricamento. La prova più veloce ha raggiunto 72,375 °C. Il processo era limitato all'83% di un core CPU. Altri servizi erano in esecuzione. Si tratta di una prova breve su una sola domanda.
+
+Nella colonna `draft_vocab` del CSV il valore 0 indica i primi 32.768 ID. Le altre righe provano una selezione per frequenza su 6.228.999 token di codice e documentazione del progetto llama.cpp, senza aggiungere le richieste della prova. Le righe `Q4_initial` risalgono alla versione intermedia con un trasferimento per proposta. Le righe `Q4` e `Q8` usano la catena sulla GPU. Il Q4 ha generato 512 token e il Q8 si è fermato prima. L'impronta SHA-256 nel CSV riporta le differenze di uscita tra formati e consente di verificare le corrispondenze all'interno di ciascuna serie.
+
+Per ricreare la lista usata qui servono un checkout pulito di llama.cpp alla revisione indicata sotto e lo stesso tokenizer Qwen4. Imposta `LLAMA_SRC` alla cartella di quel checkout.
+
+```sh
+python3 - <<'PY' > corpus.txt
+from pathlib import Path
+import hashlib, os, subprocess, sys
+root = Path(os.environ["LLAMA_SRC"])
+names = subprocess.check_output(["git", "-C", root, "ls-files", "-z", "--",
+                                 "src", "common", "ggml/src", "examples", "docs"])
+corpus = bytearray()
+for name in names.decode().strip("\0").split("\0"):
+    f = root / name
+    if f.suffix not in {".cpp", ".c", ".md", ".h", ".py"} or f.is_symlink():
+        continue
+    if f.stat().st_size > 500000 or "probe" in f.name or "benchmark" in f.name:
+        continue
+    corpus.extend(f.read_text("utf8", errors="replace").encode() + b"\n")
+    if len(corpus) > 18 * 1024**2:
+        break
+assert hashlib.sha256(corpus).hexdigest() == "42d4080a9ea7d3731f5601e46ae773e40e38f1ad7692dd367d31bdf75d3d03b0"
+sys.stdout.buffer.write(corpus)
+PY
+./draft_vocab "$MODEL" 32768 < corpus.txt > vocab.txt
+sha256sum vocab.txt
+python3 bench_single.py ./jarvis-hip "$MODEL" --int8 --depths 4 --draft-vocab vocab.txt
+```
+
+L'impronta SHA-256 della lista di 32.768 ID è `c79d6b010030ecb751a5f6451ad16d010c5d8b3dca3fd412e7c3509b2f3d345a`. Per le liste più piccole usa rispettivamente le prime 8.192 o 16.384 righe. Le tre prove della variante con lista sono state controllate anche contro l'impronta degli ID della generazione diretta.
+
+### Riferimento Vulkan
+
+Sul medesimo Q8_0 abbiamo verificato che `/apply-template` del server produca esattamente il prompt del percorso HIP. In un processo separato abbiamo usato la revisione [8e821c7 di llama.cpp](https://github.com/ggml-org/llama.cpp/commit/8e821c7292c94a291e9b8e8ae4b4bf0debcb0e5b) con `GGML_VK_MAX_NODES_PER_SUBMIT=30`, `-c 131072 -ctk f16 -ctv f16 -np 1 -ngl 99 -fa on -t 2 -tb 2 --no-warmup --lazy-mode on --fit off --spec-type draft-mtp` e `--spec-draft-n-max` pari a 4 o 2. Il limite CPU era l'85% di un core. Dopo 32 token di riscaldamento, tre richieste Chat Completions per configurazione con temperatura 0, top-k 1 e massimo 512 token.
+
+| Proposte | Token nelle tre prove | Token/s del server | Mediana token/s |
+| --- | --- | --- | ---: |
+| 4 | 268 / 269 / 274 | 71,55 / 75,40 / 71,09 | 71,55 |
+| 2 | 512 / 474 / 512 | 74,65 / 71,19 / 77,26 | 74,65 |
+
+Le lunghezze e i testi di Vulkan sono cambiati tra esecuzioni. Il server usa un diverso contesto e un proprio cronometro. La [prova pubblicata da sudoingX](https://github.com/sudoingX/qwen4-35b-mtp/blob/master/strix-halo/README.md) riporta 102,9 token/s sul proprio ramo Vulkan con frequenza della GPU fissata in alto, profilo performance e previsione Q4_0. Le nostre prove non hanno replicato quel risultato.
+
+Nel test italiano su 12 casi brevi il Q8_0 ha ottenuto **10/12** in tutte e tre le configurazioni provate. Attivazioni in virgola mobile, `--int8` diretto e `--int8 --draft 2` hanno prodotto gli stessi ID. Restano errati i casi 9 e 11. Il picco nei test italiani è stato di 78,5 °C. Questo piccolo insieme non dimostra l’equivalenza con il modello BF16 o un vantaggio di qualità rispetto al Q4.
+
+## Prime prove MTP con UD-Q4_K_M
+
+Per provare la previsione MTP passa `--mtp` al binario o a `local_api.py`, oppure `mtp=True` a `Resident`. L'adattatore di Jarvis accetta `JARVIS_AMD_MTP=1`. Usa questa opzione solo sul binario HIP e sui GGUF Q4 e Q8 indicati, con lo strato `blk.40.nextn`. Il percorso diretto resta il predefinito. Dalla riga di comando puoi usare fino a 1.024 token di contesto. Il valore predefinito e il limite HTTP restano 512.
 
 L'idea di limitare il vocabolario della sola previsione viene dalla [prova di sudoingX sulla Radeon 8060S](https://github.com/sudoingX/qwen4-35b-mtp/blob/master/strix-halo/README.md). Qui lo strato MTP riceve lo stato del modello e l'ultimo token. Propone tre token tra i primi 32.768 ID. Il modello principale valuta quattro posizioni in blocco con tutte le 248.320 voci. Alla prima divergenza emette la scelta del modello principale e ripristina lo stato ricorrente e delle convoluzioni al punto corretto. L'attenzione causale ignora le posizioni scartate. Se la prima proposta viene respinta, il motore attende tre passi prima di riprovare. Dopo almeno 15 proposte, se ne accetta meno di un terzo, continua in modalità diretta fino alla fine della risposta.
 
@@ -18,7 +118,7 @@ python3 bench_mtp.py ./jarvis-hip "$MODEL" --task code
 python3 bench_mtp.py ./jarvis-hip "$MODEL" --task quality
 ```
 
-[Misure per caso](native_mtp.csv) su Ryzen AI Max+ 395 e Radeon 8060S. Un processo alla volta e una sessione, GGUF UD-Q4_K_M, 1.024 token di contesto, scelta greedy. I valori sono token/s durante la generazione dopo il primo token. I test confrontano ID, testo in byte e fine della generazione. `--trace-ids` scrive gli ID su stderr e va usato solo per dati di prova. Il benchmark da terminale non imposta limiti termici. Sul banco abbiamo controllato i sensori separatamente e arrestato una prova a 81 °C. Per le ripetizioni abbiamo aggiunto pause al caricamento da 72 °C fino a meno di 65 °C.
+[Misure per caso](native_mtp.csv) su Ryzen AI Max+ 395 e Radeon 8060S. Un processo alla volta e una sessione, GGUF UD-Q4_K_M, 1.024 token di contesto, scelta greedy. I valori sono token/s durante la generazione dopo il primo token. I test confrontano ID, testo in byte e fine della generazione. `--trace-ids` scrive gli ID su stderr e va usato solo per dati di prova. Il benchmark da terminale non imposta limiti termici. Sul banco abbiamo controllato i sensori separatamente e arrestato una prova a 81 °C. Per le ripetizioni Q4 abbiamo aggiunto pause al caricamento da 72 °C fino a meno di 65 °C.
 
 | Caso | Attivazioni del modello principale | Diretto | MTP | Token emessi |
 | --- | --- | ---: | ---: | ---: |
@@ -51,14 +151,14 @@ Senza argomenti il test usa valori sintetici. Il file di campioni facoltativo co
 - `amd.hip` gestisce i tensori, la memoria, le sequenze di operazioni HIP Graph e la cache del prefisso di sistema. Conserva uno stato ricorrente e la memoria di attenzione per quel prefisso. Ogni richiesta genera nuovamente il testo. Un cambio di istruzioni ricostruisce il prefisso.
 - Il motore elabora il testo in ingresso in gruppi di 16, 4 o 1 token della stessa richiesta. Il kernel `fourQ8` legge una porzione dei pesi per quattro posizioni alla volta. Le convoluzioni temporali e lo stato ricorrente avanzano in ordine e l'attenzione resta causale. Il percorso `--serial` usa un token alla volta per l'ingresso.
 - Quattro copie dello stato sulla GPU consentono di riprendere da un prefisso già calcolato. Il confronto richiede la corrispondenza esatta di tutti gli ID dei token precedenti. Il motore scarta la copia meno usata di recente e invalida tutte le copie se cambia il sistema. Le copie occupano in totale fino a 412,375 MiB con la capacità di 1.024 token (540,375 MiB con MTP) e vivono nel processo del singolo utente. Per disattivarle usa `--no-checkpoints`.
-- `amd_ops.hpp` contiene i kernel. La rete usa quattro flussi residui, 30 strati ricorrenti e 10 di attenzione causale. Il router sceglie otto esperti e usa anche quello condiviso. La tabella degli n-grammi IQ4_NL o BF16 rimane mappata dal file. Per ogni token vengono lette le 16 righe necessarie.
+- `amd_ops.hpp` contiene i kernel. La rete usa quattro flussi residui, 30 strati ricorrenti e 10 di attenzione causale. Il router sceglie otto esperti e usa anche quello condiviso. La tabella degli n-grammi IQ4_NL, Q8 o BF16 rimane mappata dal file. Per ogni token vengono lette le 16 righe necessarie.
 - `--int8` quantizza gruppi di 32 attivazioni ed esegue prodotti scalari su byte con le istruzioni AMD. Riordina i pesi Q8 in memoria, separando scale e valori. La quantizzazione e l'ordine delle somme possono cambiare le risposte. Per confrontare i calcoli con attivazioni in virgola mobile togli l'opzione. Con `--eager` si possono studiare i singoli lanci dei kernel.
 
 Il calcolo è scritto in C++17 e HIP. Il binario usa il runtime ROCm e PCRE2 a 8 bit. Non richiede libllama, ggml o PyTorch. I pesi preaddestrati sono esterni. Per il disegno abbiamo studiato l'architettura Qwen4, [l'implementazione di riferimento](https://github.com/ggml-org/llama.cpp/blob/8e821c7292c94a291e9b8e8ae4b4bf0debcb0e5b/src/models/qwen4exp.cpp), il caricamento selettivo di [ds4](https://github.com/antirez/ds4) e le misure di riuso in [kimi-k3-in-c](https://github.com/FareedKhan-dev/kimi-k3-in-c).
 
 ## Requisiti e avvio
 
-La configurazione provata è Linux x86-64, Radeon 8060S `gfx1151` con wave32, Qwen4-35B-A3B UD-Q4_K_M diviso in due file, circa 32,77 GiB complessivi. Usa solo pesi da una fonte attendibile. I test di generazione completa usano questa variante. Per questo GGUF il programma richiede almeno 26 GiB disponibili sul dispositivo all'avvio, oltre alla memoria di sistema per la mappatura dei file. I tensori trasferiti occupano 23.033.211.392 byte, esclusi buffer e runtime.
+La configurazione provata è Linux x86-64, Radeon 8060S `gfx1151` con wave32, Qwen4-35B-A3B UD-Q4_K_M diviso in due file, circa 32,77 GiB complessivi. Usa solo pesi da una fonte attendibile. Questa variante è quella usata dalle serie storiche più sotto. Per questo GGUF il programma richiede almeno 26 GiB disponibili sul dispositivo all'avvio, oltre alla memoria di sistema per la mappatura dei file. I tensori trasferiti occupano 23.033.211.392 byte, esclusi buffer e runtime.
 
 Con hipcc, header ROCm, PCRE2 di sviluppo e un compilatore C++17 installati, dalla cartella `inference` esegui
 

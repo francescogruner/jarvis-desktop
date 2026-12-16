@@ -11,6 +11,8 @@
 #include <vector>
 #include <sys/mman.h>
 #include <thread>
+#include <fstream>
+#include <type_traits>
 #include <algorithm>
 namespace rdna {
 using std::string;
@@ -38,12 +40,15 @@ struct Decoder {
     hipGraphExec_t graphs[10]{};
     int batch=1;
     bool tiled=true;
-    bool eager,fast,spec,trace=false,bf16=false;
+    bool eager,fast,spec,trace=false,bf16=false,q8=false;
+    int width;
     float *rollback=nullptr,*hidden=nullptr,*draft_kv=nullptr;
     Byte* staging;
     Quant* quant;
     Step *step;
-    Pick *picks;
+    Pick *picks,*proposals=nullptr;
+    int *remap=nullptr,shortlist=SHORTLIST;
+    Byte *head=nullptr;
     Routes *rt;
     static constexpr int BASE=REC+10*MAXCTX*1024;
     int STATE=BASE;
@@ -52,17 +57,18 @@ struct Decoder {
     vector<int> cached;
     size_t model_bytes=0;
 
-    Decoder(const GGUF& f,bool eager_mode,bool fast_mode,bool use_mtp):file(f),table(f.at("per_layer_token_embd.weight")),
+    Decoder(const GGUF& f,bool eager_mode,bool fast_mode,int nproposals,const vector<int>& vocab):file(f),table(f.at("per_layer_token_embd.weight")),
         factors(f.ints("qwen4exp.ple.layer_multipliers")),offsets(f.ints("qwen4exp.ple.head_offsets")),
-        sizes(f.ints("qwen4exp.ple.head_vocab_sizes")),eager(eager_mode),fast(fast_mode),spec(use_mtp){
+        sizes(f.ints("qwen4exp.ple.head_vocab_sizes")),eager(eager_mode),fast(fast_mode),spec(nproposals!=0),width(nproposals+1){
         hipDeviceProp_t prop{};
         HIP(hipGetDeviceProperties(&prop,0));
         if(prop.warpSize!=32 || string(prop.gcnArchName).find("gfx1151")!=0)
             throw runtime_error("this build requires gfx1151 wave32");
         if(f.ints("qwen4exp.attention.indexer.top_k").at(0)<MAXCTX)throw runtime_error("unsupported attention window");
         bf16=f.at("output.weight").type==BF16;
+        q8=table.type==Q8;
         if(bf16&&(fast||spec))throw runtime_error("BF16 requires unmodified activations and no draft");
-        if(f.str("general.architecture")!="qwen4exp" || table.type!=(bf16?BF16:IQNL) ||
+        if(f.str("general.architecture")!="qwen4exp" || table.type!=(bf16?BF16:q8?Q8:IQNL) ||
            table.shape.size()!=2 || table.shape[0]!=128 || factors.size()!=3 ||
            offsets.size()!=16 || sizes.size()!=16)throw runtime_error("unsupported Qwen4 PLE");
         for(int i=0;i<16;i++)
@@ -70,17 +76,18 @@ struct Decoder {
                 throw runtime_error("bad PLE metadata");
         size_t free_bytes,total;
         HIP(hipMemGetInfo(&free_bytes,&total));
-        const uint64_t need=uint64_t(bf16?69:26)<<30;
+        const uint64_t need=uint64_t(bf16?69:q8?39:26)<<30;
         if(free_bytes<need)throw runtime_error(bf16?"BF16 needs 69 GiB free on the GPU":"insufficient free device memory");
         auto begin=uintptr_t(table.data)&~uintptr_t(4095);
         madvise((void*)begin,table.bytes+uintptr_t(table.data)-begin,MADV_RANDOM);
         HIP(hipStreamCreateWithFlags(&stream,hipStreamNonBlocking));
         step=mem.get<Step>(BLOCK);
         staging=mem.get<Byte>(32u<<20);quant=mem.get<Quant>(8*BLOCK);
-        picks=mem.get<Pick>(4*256);
+        picks=mem.get<Pick>(5*256);
         if(spec){
+            proposals=mem.get<Pick>(4);
             STATE+=MAXCTX*N;
-            rollback=mem.get<float>(3*REC);
+            rollback=mem.get<float>((width-1)*REC);
             draft_kv=mem.get<float>(MAXCTX*1024);
         }
         rt=mem.get<Routes>(BLOCK);
@@ -90,12 +97,20 @@ struct Decoder {
         gate=mem.get<float>(STRIDE*BLOCK);x=mem.get<float>(STRIDE*BLOCK);y=mem.get<float>(STRIDE*BLOCK);
         qkv=mem.get<float>(STRIDE*BLOCK);att=mem.get<float>(STRIDE*BLOCK);buf=mem.get<float>(STRIDE*BLOCK);
         g=mem.get<float>(STRIDE*BLOCK);prob=mem.get<float>(STRIDE*BLOCK);
-        proj=mem.get<float>(STRIDE*BLOCK);logits=mem.get<float>(4*V);
+        proj=mem.get<float>(STRIDE*BLOCK);logits=mem.get<float>(5*V);
         HIP(hipMemset(step,0,sizeof(Step)));HIP(hipMemset(state,0,STATE*4));
         HIP(hipMemset(lo,0,288*4));
         HIP(hipDeviceSynchronize());
         // First pass uploads weights and validates every shape before capturing any graph.
         forward(true);
+        if(!vocab.empty()){
+            shortlist=int(vocab.size());
+            remap=mem.get<int>(shortlist);
+            head=mem.get<Byte>(size_t(shortlist)*bytes<Q8>(H));
+            HIP(hipMemcpyAsync(remap,vocab.data(),shortlist*sizeof(int),hipMemcpyHostToDevice,stream));
+            const Byte* full=weight("output.weight",Q8,{H,V},true);
+            headRows<<<shortlist,H/16,0,stream>>>(full,head,remap,shortlist);
+        }
         if(spec)propose(1,false,true);
         HIP(hipStreamSynchronize(stream));
         HIP(hipGetLastError());
@@ -119,7 +134,7 @@ struct Decoder {
         auto& t=file.at(key);
         if(t.type!=unsigned(type)||t.shape!=shape)throw runtime_error("wrong shape or format: "+key);
         model_bytes+=t.bytes;
-        if(model_bytes>(uint64_t(bf16?66:24)<<30))throw runtime_error("weight budget");
+        if(model_bytes>(uint64_t(bf16?66:q8?36:24)<<30))throw runtime_error("weight budget");
         auto p=mem.get<Byte>(t.bytes);
         // Upload in small chunks so that the mmap can be reclaimed under pressure.
         if(reorder){
@@ -144,6 +159,14 @@ struct Decoder {
     const float *f32(const string& name,Dim shape){
         return reinterpret_cast<const float*>(weight(name,F32,shape));
     }
+    // Specialize the verification graph once at capture. Prefill handles
+    // either a single position or a multiple of four.
+    template<class Fn> void tile(Fn fn){
+        if(batch==2)fn(std::integral_constant<int,2>{});
+        else if(batch==3)fn(std::integral_constant<int,3>{});
+        else if(batch==5)fn(std::integral_constant<int,5>{});
+        else fn(std::integral_constant<int,4>{});
+    }
     template<int T=Q8> void mv(const string& name,const float *src,float *dst,unsigned n,unsigned rows,bool vector=false){
         if(bf16&&T==Q8){
             auto b=weight(name,BF16,vector?Dim{n}:Dim{n,rows});
@@ -153,12 +176,18 @@ struct Decoder {
         auto w=weight(name,T,vector?Dim{n}:Dim{n,rows},T==Q8);
         if constexpr(T==Q8){
             if(fast&&n>=512)quant8<<<dim3(n/512,1,batch),128,0,stream>>>(quant,src);
-            if(n==256&&batch>=4)fourUp<<<dim3(rows/4,1,batch/4),128,0,stream>>>(w,src,dst,rows);
+            if(n==256&&batch>1)tile([&](auto group){
+                constexpr int W=decltype(group)::value;
+                fourUp<W><<<dim3(rows/4,1,batch/W),128,0,stream>>>(w,src,dst,rows);
+            });
             else if(n==256)mat8<256,false><<<dim3(rows/4,1,batch),128,0,stream>>>(w,src,quant,dst,rows);
             else if(n==2048)packed<2048>(w,src,dst,rows);
             else if(n==4096)packed<4096>(w,src,dst,rows);
             else if(n==8192){
-                if(fast&&batch>=4)fourDown<<<dim3(rows,1,batch/4),256,0,stream>>>(w,quant,dst,rows);
+                if(fast&&batch>1)tile([&](auto group){
+                    constexpr int W=decltype(group)::value;
+                    fourDown<W><<<dim3(rows,1,batch/W),256,0,stream>>>(w,quant,dst,rows);
+                });
                 else if(fast)splitHC<<<dim3(rows,1,batch),256,0,stream>>>(w,quant,dst,rows);
                 else packed<8192>(w,src,dst,rows);
             }
@@ -166,7 +195,10 @@ struct Decoder {
         }else gemv<T><<<dim3((rows+3)/4,1,batch),128,0,stream>>>(w,src,dst,n,rows);
     }
     template<int D> void packed(const Byte* w,const float* src,float* dst,int rows){
-        if(fast&&batch>=4)fourQ8<D><<<dim3((rows+3)/4,1,batch/4),128,0,stream>>>(w,quant,dst,rows);
+        if(fast&&batch>1)tile([&](auto group){
+            constexpr int W=decltype(group)::value;
+            fourQ8<D,W><<<dim3((rows+3)/4,1,batch/W),128,0,stream>>>(w,quant,dst,rows);
+        });
         else if(fast)mat8<D,true><<<dim3((rows+3)/4,1,batch),128,0,stream>>>(w,src,quant,dst,rows);
         else mat8<D,false><<<dim3((rows+3)/4,1,batch),128,0,stream>>>(w,src,quant,dst,rows);
     }
@@ -180,9 +212,9 @@ struct Decoder {
     template<int T,bool DOWN,int SHARED> void expert(){
         constexpr unsigned n=DOWN?512:H,m=DOWN?H:512;
         string stem=DOWN?"ffn_down":"ffn_gate";
-        const Byte *w=weight(stem+"_exps.weight",T,{n,m,256});
+        const Byte *w=weight(stem+"_exps.weight",T,{n,m,256},T==Q8&&fast);
         const Byte *sw=weight(stem+"_shexp.weight",SHARED,{n,m});
-        const Byte *u=DOWN?nullptr:weight("ffn_up_exps.weight",T,{n,m,256});
+        const Byte *u=DOWN?nullptr:weight("ffn_up_exps.weight",T,{n,m,256},T==Q8&&fast);
         const Byte *su=DOWN?nullptr:weight("ffn_up_shexp.weight",SHARED,{n,m});
         if(fast){
             if constexpr(DOWN)quantRoutes<<<dim3(8,1,batch),128,0,stream>>>(quant,buf);
@@ -202,6 +234,7 @@ struct Decoder {
         }
         switch(file.at(prefix+"ffn_gate_exps.weight").type){
             case IQXS:expert<IQXS,false,SHARED>();break;
+            case Q8:expert<Q8,false,SHARED>();break;
             case Q4K:expert<Q4K,false,SHARED>();break;
             case Q5K:expert<Q5K,false,SHARED>();break;
             default:throw runtime_error("unsupported expert format");
@@ -209,23 +242,30 @@ struct Decoder {
         switch(file.at(prefix+"ffn_down_exps.weight").type){
             case Q5K:expert<Q5K,true,SHARED>();break;
             case Q6K:expert<Q6K,true,SHARED>();break;
+            case Q8:expert<Q8,true,SHARED>();break;
             default:throw runtime_error("unsupported expert down format");
         }
         combineExperts<<<dim3(8,1,batch),256,0,stream>>>(h,proj,rt,g+256,lo+256);
     }
     void forward(bool tail,int width=1){
-        float *save=tail&&width==4?rollback:nullptr;
+        float *save=tail&&width>1?rollback:nullptr;
         batch=width;
         prefix="";
         if(bf16)embed<BF16,BF16><<<dim3(8,1,batch),256,0,stream>>>(weight("token_embd.weight",BF16,{H,V}),step,h,y);
+        else if(q8)embed<Q8,Q8><<<dim3(8,1,batch),256,0,stream>>>(weight("token_embd.weight",Q8,{H,V}),step,h,y);
         else embed<Q5K,IQNL><<<dim3(8,1,batch),256,0,stream>>>(weight("token_embd.weight",Q5K,{H,V}),step,h,y);
         float *hist=state,*ssm=hist+9*N,*kv=ssm+30*(A*128+3*N);
         for(int layer=0;layer<40;layer++){
             prefix="blk."+std::to_string(layer)+".";
             if(layer==1){
                 // The embedding from step must survive layer 0. Keep it in y.
-                mv<BF16>("ple_key.weight",y,gate,H,N);
-                mv<BF16>("ple_value.weight",y,x,H,H);
+                if(q8){
+                    mv("ple_key.weight",y,gate,H,N);
+                    mv("ple_value.weight",y,x,H,H);
+                }else{
+                    mv<BF16>("ple_key.weight",y,gate,H,N);
+                    mv<BF16>("ple_value.weight",y,x,H,H);
+                }
                 norm4<<<dim3(4,1,batch),256,0,stream>>>(gate,gate,f32("ple_norm_key.weight",{N}));
                 norm4<<<dim3(4,1,batch),256,0,stream>>>(xn,h,f32("ple_norm_query.weight",{N}));
                 pleValue<<<dim3(4,1,batch),256,0,stream>>>(buf,gate,xn,x);
@@ -269,16 +309,21 @@ struct Decoder {
         }
     }
     // Block 40 is only a proposer. Its weights and attention memory never
-    // replace those of the target. Each Q5 projection uses the draft layout.
+    // replace those of the target. The embedding stays in the GGUF layout.
     void propose(int count,bool chained,bool predict){
+        if(q8)proposal<Q8>(count,chained,predict);
+        else proposal<Q5K>(count,chained,predict);
+    }
+    template<int T> void proposal(int count,bool chained,bool predict){
         batch=count;
         prefix="";
-        const Byte *words=weight("token_embd.weight",Q5K,{H,V});
+        const Byte *words=weight("token_embd.weight",T,{H,V});
         prefix="blk.40.";
-        draftInput<<<dim3(2,1,count),256,0,stream>>>(buf,hidden,h,words,step,
+        draftInput<T><<<dim3(2,1,count),256,0,stream>>>(buf,hidden,h,words,step,
                 f32("nextn.enorm.weight",{H}),f32("nextn.hnorm.weight",{N}),chained);
-        draftEH<<<dim3(H/4,4,count),128,0,stream>>>(weight("nextn.eh_proj.weight",Q5K,{2*H,H}),buf,h);
+        draftEH<T><<<dim3(H/4,4,count),128,0,stream>>>(weight("nextn.eh_proj.weight",T,{2*H,H}),buf,h);
         auto linear=[&](string name,const float *src,float *dst,int n,int rows){
+            if constexpr(T==Q8){mv(name,src,dst,n,rows);return;}
             const auto *w=weight(name,Q5K,{unsigned(n),unsigned(rows)});
             if(n>=512){
                 quant8<<<dim3(n/512,1,count),128,0,stream>>>(quant,src);
@@ -288,7 +333,7 @@ struct Decoder {
         auto mix_draft=[&](string key,bool last=false){
             norm4<<<dim3(4,1,count),256,0,stream>>>(xn,h,f32(key+"norm.weight",{N}));
             linear(key+(last?"down.weight":"down_inject.weight"),xn,lo,N,last?256:260);
-            hcLow<<<dim3(1,1,count),288,0,stream>>>(lo);
+            if(T!=Q8||!fast)hcLow<<<dim3(1,1,count),288,0,stream>>>(lo);
             linear(key+"up.weight",lo,gate,256,N);
             mix<<<dim3(8,1,count),256,0,stream>>>(x,xn,gate);
         };
@@ -304,14 +349,14 @@ struct Decoder {
         linear("attn_output.weight",att,buf,A,H);
         inject4<<<8,256,0,stream>>>(h,buf,lo+256);
         mix_draft("hc_ffn_");
-        moe<Q5K>();
+        moe<T>();
         mix_draft("nextn.hc_head_",true);
         prefix="";
-        const auto *w=weight("output.weight",Q8,{H,V},true);
+        const auto *w=head?head:weight("output.weight",Q8,{H,V},true);
         quant8<<<4,128,0,stream>>>(quant,x);
-        mat8<H,true><<<SHORTLIST/4,128,0,stream>>>(w,x,quant,logits,V);
-        maxima<<<SHORTLIST/1024,256,0,stream>>>(logits,picks);
-        winner<<<1,256,0,stream>>>(picks,SHORTLIST);
+        mat8<H,true><<<shortlist/4,128,0,stream>>>(w,x,quant,logits,head?shortlist:V);
+        maxima<<<shortlist/1024,256,0,stream>>>(logits,picks);
+        winner<<<1,256,0,stream>>>(picks,shortlist);
     }
     void dispatch(int index){
         switch(index){
@@ -319,7 +364,7 @@ struct Decoder {
             case 1:forward(true);break;
             case 2:forward(false,4);break;
             case 3:forward(false,BLOCK);break;
-            case 4:forward(true,4);break;
+            case 4:forward(true,width);break;
             case 5:propose(1,false,true);break;
             case 6:propose(1,true,true);break;
             case 7:propose(1,false,false);break;
@@ -335,7 +380,7 @@ struct Decoder {
     // Previous draft keys are valid only up to the last target-confirmed
     // prefix. Recreate missing keys from the stored target residuals.
     int draft_cursor=0;
-    Pick draft_step(const vector<int>& ids,int pos,int count,int graph){
+    void draft_keys(const vector<int>& ids,int pos,int count,int graph){
         Step s[BLOCK]{};
         if(pos<0||pos+count>MAXCTX||pos+count>=int(ids.size()))throw runtime_error("draft position");
         for(int i=0;i<count;i++){
@@ -344,12 +389,25 @@ struct Decoder {
         }
         HIP(hipMemcpyAsync(step,s,size_t(count)*sizeof(Step),hipMemcpyHostToDevice,stream));
         submit(graph);
-        Pick choice{};
-        if(graph==5||graph==6)HIP(hipMemcpyAsync(&choice,picks,sizeof(Pick),hipMemcpyDeviceToHost,stream));
         HIP(hipStreamSynchronize(stream));
-        if(choice.id<0||choice.id>=SHORTLIST||!std::isfinite(choice.score))
-            throw runtime_error("invalid proposal");
-        return choice;
+    }
+    void draft_chain(vector<int>& trial,int pos){
+        Step s{};
+        s.pos=pos-1;
+        s.id=trial[pos];
+        HIP(hipMemcpyAsync(step,&s,sizeof(s),hipMemcpyHostToDevice,stream));
+        for(int j=0;j<width-1;j++){
+            submit(j?6:5);
+            chain<<<1,1,0,stream>>>(step,picks,proposals+j,remap,shortlist);
+        }
+        Pick results[4];
+        HIP(hipMemcpyAsync(results,proposals,(width-1)*sizeof(Pick),hipMemcpyDeviceToHost,stream));
+        HIP(hipStreamSynchronize(stream));
+        for(int j=0;j<width-1;j++){
+            auto p=results[j];
+            if(p.id<0||p.id>=V||!std::isfinite(p.score))throw runtime_error("invalid proposal");
+            trial.push_back(p.id);
+        }
     }
     // Returns a guaranteed target token at the first mismatch or after all
     // proposals match. The caller never streams unverified tokens.
@@ -358,30 +416,29 @@ struct Decoder {
         while(draft_cursor<pos-1){
             int rest=pos-1-draft_cursor;
             int width=rest>=BLOCK?BLOCK:rest>=4?4:1;
-            draft_step(ids,draft_cursor,width,width==1?7:width==4?8:9);
+            draft_keys(ids,draft_cursor,width,width==1?7:width==4?8:9);
             draft_cursor+=width;
         }
         vector<int> trial=ids;
-        for(int j=0;j<3;j++)
-            trial.push_back(draft_step(trial,pos-1+j,1,j?6:5).id);
+        draft_chain(trial,pos);
         draft_cursor=pos;
-        Step s[4]{};
-        for(int j=0;j<4;j++)fill(s[j],trial,pos+j);
-        HIP(hipMemcpyAsync(step,s,sizeof(s),hipMemcpyHostToDevice,stream));
+        Step s[5]{};
+        for(int j=0;j<width;j++)fill(s[j],trial,pos+j);
+        HIP(hipMemcpyAsync(step,s,width*sizeof(Step),hipMemcpyHostToDevice,stream));
         submit(4);
-        Pick host[4*256];
-        HIP(hipMemcpyAsync(host,picks,sizeof(host),hipMemcpyDeviceToHost,stream));
+        Pick host[5*256];
+        HIP(hipMemcpyAsync(host,picks,width*256*sizeof(Pick),hipMemcpyDeviceToHost,stream));
         HIP(hipStreamSynchronize(stream));
         int used=0;
-        for(int j=0;j<4;j++){
+        for(int j=0;j<width;j++){
             Pick p=host[j*256];
             if(p.id<0||p.id>=V||!std::isfinite(p.score))throw runtime_error("invalid target");
             out[used++]=p;
-            if(j==3||p.id!=trial[pos+1+j])break;
+            if(j+1==width||p.id!=trial[pos+1+j])break;
         }
         // Only recurrent history needs restoring. Causal attention cannot read
         // discarded positions and the next step overwrites them before use.
-        if(used<4)HIP(hipMemcpyAsync(state,rollback+(used-1)*REC,REC*sizeof(float),
+        if(used<width)HIP(hipMemcpyAsync(state,rollback+(used-1)*REC,REC*sizeof(float),
                                     hipMemcpyDeviceToDevice,stream));
         return used;
     }
@@ -397,7 +454,7 @@ struct Decoder {
         for(int i=0;i<16;i++){
             if(i==8)hash^=uint64_t(before)*factors[2];
             size_t row=offsets[i]+hash%sizes[i];
-            size_t stride=bf16?256:72;
+            size_t stride=bf16?256:q8?136:72;
             std::memcpy(s.ple+i*stride,table.data+row*stride,stride);
         }
     }
@@ -481,12 +538,12 @@ struct Decoder {
         int accepted=0,drafted=0,cooldown=0;
         draft_cursor=0;
         while(n<limit&&!eos){
-            Pick out[4];
+            Pick out[5];
             int emit=1;
-            if(spec&&n>0&&limit-n>=4&&cooldown==0){
+            if(spec&&n>0&&limit-n>=width&&cooldown==0){
                 emit=speculate(ids,out);
                 accepted+=emit-1;
-                drafted+=3;
+                drafted+=width-1;
                 if(emit==1)cooldown=3;
                 // Cut off speculative overhead on low-agreement prose.
                 if(drafted>=15&&accepted*3<drafted)cooldown=limit;
@@ -572,37 +629,81 @@ static void chat(Decoder& d,const Tokenizer& tok,const string& line,int ctx,int 
     }
     d.complete(tok,sys,ids,limit,false);
 }
+// Single-user text template from the Qwen4 GGUF, high reasoning effort.
+// The caller supplies one output budget and one plain user message per line.
+static void userOnly(Decoder& d,const Tokenizer& tok,int ctx,int maxout,bool quiet){
+    auto sys=tok.encode("<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n");
+    string line;
+    while(read(line)){
+        auto sep=line.find(' ');
+        if(!sep||sep==string::npos||sep+1>=line.size())throw runtime_error("expected budget and user text");
+        size_t used=0;
+        int limit=std::stoi(line.substr(0,sep),&used);
+        if(used!=sep||limit<1||limit>maxout)throw runtime_error("invalid user budget");
+        auto user=tok.encode("<|im_start|>user\n"+line.substr(sep+1)+"<|im_end|>\n<|im_start|>assistant\n<think>");
+        if(user.empty()||sys.size()+user.size()+limit>size_t(ctx))throw runtime_error("context limit");
+        auto ids=sys;
+        ids.insert(ids.end(),user.begin(),user.end());
+        d.complete(tok,sys,ids,limit,quiet);
+    }
+}
+static vector<int> read_vocab(const string& path){
+    std::ifstream in(path);
+    if(!in)throw runtime_error("draft vocabulary unavailable");
+    vector<int> ids;
+    vector<bool> seen(V,false);
+    string entry;
+    while(in>>entry){
+        if(ids.size()>=SHORTLIST||entry.size()>6||entry.find_first_not_of("0123456789")!=string::npos)
+            throw runtime_error("invalid draft vocabulary");
+        int token=std::stoi(entry);
+        if(token>=V||seen[token]||(token>=248044&&token<=248076))
+            throw runtime_error("invalid draft ID");
+        seen[token]=true;
+        ids.push_back(token);
+    }
+    if(!in.eof()||ids.empty()||ids.size()%1024)throw runtime_error("draft size must be a multiple of 1024");
+    return ids;
+}
 static int app(int argc,char** argv){
-    if(argc<2)throw runtime_error("usage: jarvis-hip MODEL.gguf [--tokens 96] [--ctx 512] [--int8] [--mtp] [--eager] [--chat] [--serial] [--no-checkpoints]");
-    int ctx=512,limit=96;
-    bool quiet=false,variable=false,eager=false,fast=false,multi=false,serial=false,reuse=true,mtp=false,trace=false;
+    if(argc<2)throw runtime_error("usage: jarvis-hip MODEL.gguf [--tokens 96] [--ctx 512] [--int8] [--mtp | --draft 1..4] [--draft-vocab FILE] [--eager] [--chat | --user-only] [--serial] [--no-checkpoints]");
+    vector<int> vocab;
+    int ctx=512,limit=96,mtp=0;
+    bool plain=false,quiet=false,variable=false,eager=false,fast=false,multi=false,serial=false,reuse=true,trace=false;
     for(int i=2;i<argc;i++){
         string a=argv[i];
         if(a=="--variable")variable=true;
         else if(a=="--no-checkpoints")reuse=false;
-        else if(a=="--mtp")mtp=true;
+        else if(a=="--mtp"&&!mtp)mtp=3;
         else if(a=="--trace-ids")trace=true;
+        else if(a=="--draft-vocab"&&i+1<argc&&vocab.empty())vocab=read_vocab(argv[++i]);
         else if(a=="--serial")serial=true;
         else if(a=="--chat")multi=true;
+        else if(a=="--user-only")plain=true;
         else if(a=="--quiet")quiet=true;
         else if(a=="--int8")fast=true;
         else if(a=="--eager")eager=true;
         else if(a=="--lazy"||a=="--gpu-sample")continue;
-        else if((a=="--lanes"||a=="--ctx"||a=="--tokens")&&i+1<argc){
+        else if((a=="--lanes"||a=="--ctx"||a=="--draft"||a=="--tokens")&&i+1<argc){
             string val=argv[++i];size_t end;
             int k=std::stoi(val,&end);
             if(end!=val.size()||k<=0)throw runtime_error("invalid option");
-            if(a=="--ctx")ctx=k;
+            if(a=="--draft"){
+                if(k>4||mtp)throw runtime_error("expected one draft width in 1..4");
+                mtp=k;
+            }
+            else if(a=="--ctx")ctx=k;
             else if(a=="--tokens")limit=k;
             else if(k!=1)throw runtime_error("single lane only");
         }else throw runtime_error("unknown option");
     }
     if(ctx>MAXCTX||limit>=ctx)throw runtime_error("context budget");
-    if(multi&&(variable||quiet))throw runtime_error("incompatible protocol");
+    if((multi&&(variable||quiet))||(plain&&(multi||variable)))throw runtime_error("incompatible protocol");
+    if(!vocab.empty()&&!mtp)throw runtime_error("draft vocabulary needs MTP");
     double begin=now();
     GGUF file(argv[1]);
     Tokenizer tok(file);
-    Decoder d(file,eager,fast,mtp);
+    Decoder d(file,eager,fast,mtp,vocab);
     d.trace=trace;
     d.tiled=!serial;
     d.checkpoints=reuse;
@@ -610,6 +711,7 @@ static int app(int argc,char** argv){
                 V,(now()-begin)*1000,d.model_bytes);
     std::fflush(stdout);
     string s;
+    if(plain){userOnly(d,tok,ctx,limit,quiet);return 0;}
     if(multi){
         while(read(s))chat(d,tok,s,ctx,limit);
         return 0;

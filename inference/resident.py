@@ -20,17 +20,25 @@ def line(text):
 class Resident:
     """Group requests received in the same event loop tick. No server, no disk cache."""
     def __init__(self, engine, model, system, *, lanes=4, ctx=2048, tokens=128,
-                 gpu=False, lazy=False, int8=False, mtp=False, timeout=120):
+                 gpu=False, lazy=False, int8=False, mtp=False, draft=0, draft_vocab=None, timeout=120):
         if not (1 <= lanes <= 128 and 128 <= ctx <= 131072 and (lanes+1)*ctx <= 262144
                 and 1 <= tokens < ctx and tokens <= 8192 and timeout > 0):
             raise ValueError('invalid budget')
         self.system = line(system)
         self.args = [str(Path(engine).resolve()), str(Path(model).resolve()), '--variable',
                      '--lanes', str(lanes), '--ctx', str(ctx), '--tokens', str(tokens)]
-        if (int8 or mtp) and lanes != 1:
+        if (int8 or mtp or draft) and lanes != 1:
             raise ValueError('HIP requires one lane')
+        if type(draft) is not int or not 0 <= draft <= 4 or (mtp and draft):
+            raise ValueError('choose one draft depth in 1..4 or mtp')
         if mtp:
             self.args.append('--mtp')
+        if draft:
+            self.args.extend(['--draft', str(draft)])
+        if draft_vocab is not None:
+            if not (draft or mtp):
+                raise ValueError('draft vocabulary requires MTP')
+            self.args.extend(['--draft-vocab', str(Path(draft_vocab).resolve(strict=True))])
         if int8:
             self.args.append('--int8')
         if gpu:

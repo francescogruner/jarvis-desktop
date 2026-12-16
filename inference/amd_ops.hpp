@@ -1,4 +1,4 @@
-// Standalone HIP decoder for the Qwen4 35B-A3B UD-Q4_K_M tensor layout.
+// Standalone HIP decoder for the Qwen4 35B-A3B Q4, Q8 and BF16 tensor layouts.
 // gfx1151 uses wave32. No calls to another inference engine.
 #pragma once
 #include <hip/hip_runtime.h>
@@ -190,7 +190,7 @@ template<int TYPE> __global__ void pleConv(float* h,const float* v,const float* 
         float x=norm[i],r=convWeight<TYPE>(w,i*4+3)*x;
         for(int j=0;j<3;j++)r+=hist[((slot+3*j)%9)*N+i]*convWeight<TYPE>(w,4*i+j);
         hist[slot*N+i]=x;
-        if(save&&t<3)for(int j=0;j<9;j++)save[REC*t+j*N+i]=hist[j*N+i];
+        if(save&&t+1<count)for(int j=0;j<9;j++)save[REC*t+j*N+i]=hist[j*N+i];
         h[i]+=v[i]+swish(r);
         if(t+1<count){ h+=STRIDE; v+=STRIDE; norm+=STRIDE; p+=1; }
     }
@@ -260,7 +260,7 @@ __global__ void temporal(float* a,float *history,const float *w,const float *ba,
         float x0=history[i],x1=history[i+N],x2=history[i+N*2],x3=a[i];
         float u=swish(x0*w[i*4]+x1*w[i*4+1]+x2*w[i*4+2]+x3*w[i*4+3]);
         history[i]=x1;history[i+N]=x2;history[i+N*2]=x3;
-        if(save&&t<3){
+        if(save&&t+1<count){
             float *slot=save+REC*t;
             slot[i]=x1;slot[N+i]=x2;slot[2*N+i]=x3;
         }
@@ -296,7 +296,7 @@ __global__ void delta(float *s,const float* a,const float* params,float* out,int
             int i=j*32+l;
             float f=fmaf(k[i],residual,state[j]);
             state[j]=f;
-            if(save&&t<3)save[REC*t+col*128+i]=f;
+            if(save&&t+1<count)save[REC*t+col*128+i]=f;
             y+=f*q[i];
         }
         y=sum32(y);
@@ -474,6 +474,21 @@ __global__ void quantRoutes(Quant *tmp,const float* x) {
                (unsigned(qbyte(v.z,mul))<<16)|(unsigned(qbyte(v.w,mul))<<24));
     if(!(t&7))tmp->scale[t/8]=top/127.f;
 }
+// Q8 experts keep every scale and byte. Each 32-lane wave computes a row.
+// The layout is the same as repack8 with all experts concatenated by row.
+template<int IN> DEV float expert8(const Byte *weights,int row,const Quant* u) {
+    constexpr size_t elements=256ull*512*H;
+    auto d=reinterpret_cast<const __half*>(weights)+size_t(row)*(IN/32);
+    auto packed=reinterpret_cast<const int4*>(weights+elements/16+size_t(row)*IN);
+    float total=0;
+    #pragma unroll
+    for(int j=threadIdx.x&31;j<IN/16;j+=32){
+        int4 a=packed[j],b=reinterpret_cast<const int4*>(u->data)[j];
+        int v=dp(a.w,b.w,dp(a.z,b.z,dp(a.y,b.y,dp(a.x,b.x,0))));
+        total+=v*(__half2float(d[j/2])*u->scale[j/2]);
+    }
+    return sum32(total);
+}
 // Eight routed experts run in one launch. The ninth is the shared Q8 projection.
 template<int T,bool DOWN,int SHARED=Q8> __global__ void experts(const Byte* w,const Byte* up,const Byte* sw,
            const Byte* su,const float* x,float* y,const Routes* routes,const Quant* quant) {
@@ -486,6 +501,11 @@ template<int T,bool DOWN,int SHARED=Q8> __global__ void experts(const Byte* w,co
     if(k==8){
         v=dot<SHARED>(sw+r*bytes<SHARED>(n),input,n);
         if constexpr(!DOWN)v=swish(v)*dot<SHARED>(su+r*bytes<SHARED>(n),input,n);
+    }else if constexpr(T==Q8){
+        int row=routes->index[k]*rows+r;
+        size_t off=size_t(row)*bytes<Q8>(n);
+        v=quant?expert8<n>(w,row,quant+(DOWN?k:0)):dot<Q8>(w+off,input,n);
+        if constexpr(!DOWN)v=swish(v)*(quant?expert8<n>(up,row,quant):dot<Q8>(up+off,input,n));
     }else{
         int off=(routes->index[k]*rows+r)*bytes<T>(n);
         v=quant?kprod<T>(w+off,quant+(DOWN?k:0),n):dot<T>(w+off,input,n);
@@ -526,21 +546,21 @@ __global__ void routerDot(const float *w,const float *s,const float *x,float *g)
 }
 }
 
-// Apply one Q8 weight tile to four adjacent positions. Accumulation order
+// Apply one Q8 weight tile to neighboring positions. Accumulation order
 // within each wave matches mat8 so that direct and tiled paths can be compared.
 namespace rdna {
-template<int IN> __global__ void fourQ8(const Byte *weights,const Quant *q,float *y,int rows){
+template<int IN,int W=4> __global__ void fourQ8(const Byte *weights,const Quant *q,float *y,int rows){
     int r=blockIdx.x*4+threadIdx.x/32,l=threadIdx.x&31;
     if(r>=rows)return;
     auto d=reinterpret_cast<const __half*>(weights)+size_t(r)*(IN/32);
     auto packed=weights+size_t(rows)*(IN/16)+size_t(r)*IN;
-    int first=4*blockIdx.z;
-    float total[4]{};
+    int first=W*blockIdx.z;
+    float total[W]{};
     for(int j=l;j<IN/16;j+=32){
         int4 a=reinterpret_cast<const int4*>(packed)[j];
         float w=__half2float(d[j/2]);
         #pragma unroll
-        for(int p=0;p<4;p++){
+        for(int p=0;p<W;p++){
             auto u=q+8*(first+p);
             int4 b=reinterpret_cast<const int4*>(u->data)[j];
             int v=dp(a.w,b.w,dp(a.z,b.z,dp(a.y,b.y,dp(a.x,b.x,0))));
@@ -548,7 +568,7 @@ template<int IN> __global__ void fourQ8(const Byte *weights,const Quant *q,float
         }
     }
     #pragma unroll
-    for(int p=0;p<4;p++){
+    for(int p=0;p<W;p++){
         float value=sum32(total[p]);
         if(!l)y[(rows==V?V:STRIDE)*(first+p)+r]=value;
     }
@@ -558,16 +578,37 @@ namespace rdna {
 // Draft-only inputs. A proposal combines the previous trunk activation (or
 // the previous draft activation) with the embedding of the last known ID.
 constexpr int SHORTLIST=32768;
+// The full output matrix stays intact. Only the draft ranks this subset.
+// Copy one Q8 row, with its own 64 half scales, into a compact head.
+__global__ void headRows(const Byte *full,Byte *head,const int *ids,int rows){
+    int i=blockIdx.x,j=threadIdx.x,src=ids[i];
+    if(j<H/32)
+        reinterpret_cast<uint16_t*>(head)[i*(H/32)+j]=
+            reinterpret_cast<const uint16_t*>(full)[src*(H/32)+j];
+    auto dst=reinterpret_cast<int4*>(head+rows*(H/16));
+    auto data=reinterpret_cast<const int4*>(full+V*(H/16));
+    dst[i*(H/16)+j]=data[src*(H/16)+j];
+}
+// Feed the next proposal on device. No target state or target logits are
+// modified here. Invalid proposals are sanitized, then rejected on the host.
+__global__ void chain(Step* step,const Pick *picks,Pick *out,const int *ids,int rows){
+    Pick p=picks[0];
+    if(p.id<0||p.id>=rows)p.id=-1;
+    else if(ids)p.id=ids[p.id];
+    *out=p;
+    step->id=p.id<0?0:p.id;
+    step->pos++;
+}
 __global__ void saveTrunk(const float* h,float* history,const Step* steps){
     int i=blockIdx.x*256+threadIdx.x;
     history[steps[blockIdx.z].pos*N+i]=h[blockIdx.z*STRIDE+i];
 }
-__global__ void draftInput(float* dst,const float* history,const float* dh,
+template<int T> __global__ void draftInput(float* dst,const float* history,const float* dh,
                            const Byte* words,const Step* steps,const float* en,
                            const float* hn,bool chained){
     int b=blockIdx.z,i=threadIdx.x;
     const auto &s=steps[b];
-    auto e=words+size_t(s.id)*bytes<Q5K>(H);
+    auto e=words+size_t(s.id)*bytes<T>(H);
     auto h=chained?dh:history+s.pos*N;
     dst+=b*STRIDE;
     // One normalization of the whole N-dimensional residual, one of the embedding.
@@ -580,7 +621,7 @@ __global__ void draftInput(float* dst,const float* history,const float* dh,
         float ss=0;
         float z[8];
         for(int k=0;k<8;k++){
-            z[k]=unpack<Q5K>(e,i+256*k);
+            z[k]=unpack<T>(e,i+256*k);
             ss+=z[k]*z[k];
         }
         float inv=rsqrtf(reduce<256>(ss)/H+1e-6f);
@@ -590,9 +631,9 @@ __global__ void draftInput(float* dst,const float* history,const float* dh,
         }
     }
 }
-__global__ void draftEH(const Byte* w,const float* in,float* dst){
+template<int T> __global__ void draftEH(const Byte* w,const float* in,float* dst){
     int r=blockIdx.x*4+threadIdx.x/32, stream=blockIdx.y;
-    float y=dot<Q5K>(w+size_t(r)*bytes<Q5K>(2*H),in+blockIdx.z*STRIDE+stream*2*H,2*H);
+    float y=dot<T>(w+size_t(r)*bytes<T>(2*H),in+blockIdx.z*STRIDE+stream*2*H,2*H);
     if(!(threadIdx.x&31))dst[blockIdx.z*STRIDE+stream*H+r]=y;
 }
 __global__ void draftMove(const Byte* w,const Quant *input,float *y,int width){
@@ -604,16 +645,16 @@ __global__ void draftMove(const Byte* w,const Quant *input,float *y,int width){
 namespace rdna {
 // Share both projections of the residual mixer across four positions.
 // Reductions use the same lane order as splitHC and mat8<256,false>.
-__global__ void fourDown(const Byte* weights,const Quant *q,float *y,int rows) {
+template<int W=4> __global__ void fourDown(const Byte* weights,const Quant *q,float *y,int rows) {
     auto d=reinterpret_cast<const __half*>(weights)+blockIdx.x*256;
     auto packed=reinterpret_cast<const int4*>(weights+size_t(rows)*512)+blockIdx.x*512;
-    float total[4]{};
-    int base=4*blockIdx.z;
+    float total[W]{};
+    int base=W*blockIdx.z;
     for(int j=threadIdx.x;j<512;j+=256) {
         int4 a=packed[j];
         float w=__half2float(d[j/2]);
         #pragma unroll
-        for(int p=0;p<4;p++){
+        for(int p=0;p<W;p++){
             auto u=q+8*(base+p);
             int4 b=reinterpret_cast<const int4*>(u->data)[j];
             int v=dp(a.w,b.w,dp(a.z,b.z,dp(a.y,b.y,dp(a.x,b.x,0))));
@@ -621,23 +662,23 @@ __global__ void fourDown(const Byte* weights,const Quant *q,float *y,int rows) {
         }
     }
     #pragma unroll
-    for(int p=0;p<4;p++){
+    for(int p=0;p<W;p++){
         float v=reduce<256>(total[p])*.25f;
         if(!threadIdx.x)y[(base+p)*STRIDE+blockIdx.x]=blockIdx.x<256?swish(v):v;
     }
 }
-__global__ void fourUp(const Byte* weights,const float* x,float* y,int rows){
+template<int W=4> __global__ void fourUp(const Byte* weights,const float* x,float* y,int rows){
     int r=blockIdx.x*4+threadIdx.x/32,l=threadIdx.x&31;
     auto d=reinterpret_cast<const __half*>(weights)+r*8;
     auto packed=reinterpret_cast<const int*>(weights+rows*16)+r*64;
-    int base=4*blockIdx.z;
-    float total[4]{};
+    int base=W*blockIdx.z;
+    float total[W]{};
     #pragma unroll
     for(int j=l;j<64;j+=32){
         int a=packed[j];
         float w=__half2float(d[j/8]);
         #pragma unroll
-        for(int p=0;p<4;p++){
+        for(int p=0;p<W;p++){
             float4 b=reinterpret_cast<const float4*>(x+(base+p)*STRIDE)[j];
             float v=float(int8_t(a))*b.x+float(int8_t(a>>8))*b.y+
                     float(int8_t(a>>16))*b.z+float(a>>24)*b.w;
@@ -645,7 +686,7 @@ __global__ void fourUp(const Byte* weights,const float* x,float* y,int rows){
         }
     }
     #pragma unroll
-    for(int p=0;p<4;p++){
+    for(int p=0;p<W;p++){
         float v=sum32(total[p]);
         if(!l)y[(base+p)*STRIDE+r]=v;
     }

@@ -50,11 +50,19 @@ def request_line(data):
 
 
 class Worker:
-    def __init__(self, engine, gguf, int8, *, mtp=False):
+    def __init__(self, engine, gguf, int8, *, mtp=False, draft=0, draft_vocab=None):
         self.args = [str(Path(engine).resolve()), str(Path(gguf).resolve()),
                      '--chat', '--ctx', '512', '--tokens', '256']
+        if type(draft) is not int or not 0 <= draft <= 4 or (mtp and draft):
+            raise ValueError('choose one draft depth in 1..4 or mtp')
         if mtp:
             self.args.append('--mtp')
+        if draft:
+            self.args.extend(['--draft', str(draft)])
+        if draft_vocab is not None:
+            if not (draft or mtp):
+                raise ValueError('draft vocabulary requires MTP')
+            self.args.extend(['--draft-vocab', str(Path(draft_vocab).resolve(strict=True))])
         if int8:
             self.args.append('--int8')
         self.p = None
@@ -208,10 +216,14 @@ if __name__ == '__main__':
     parser.add_argument('engine')
     parser.add_argument('gguf')
     parser.add_argument('--int8', action='store_true')
-    parser.add_argument('--mtp', action='store_true')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--mtp', action='store_true')
+    mode.add_argument('--draft', type=int, choices=range(1, 5), default=0)
+    parser.add_argument('--draft-vocab', type=Path)
     parser.add_argument('--port', type=int, default=8745)
     options = parser.parse_args()
     key = os.getenv('JARVIS_LOCAL_KEY', '')
-    app = application(Worker(options.engine, options.gguf, options.int8, mtp=options.mtp), key)
+    app = application(Worker(options.engine, options.gguf, options.int8, mtp=options.mtp,
+                             draft=options.draft, draft_vocab=options.draft_vocab), key)
     web.run_app(app, host='127.0.0.1', port=options.port, handler_cancellation=True,
                 access_log=None, print=None)

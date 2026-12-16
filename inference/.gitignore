@@ -9,3 +9,4 @@
 /build/
 *.o
 *.so*
+/draft_vocab
