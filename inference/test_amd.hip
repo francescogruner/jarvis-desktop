@@ -31,6 +31,30 @@ static void check(float* dst,int t,int n){
     }
     printf("type=%d n=%d rows=%d max_abs=%g\n",t,n,TEST_ROWS,diff);
 }
+// Distinct activations for neighboring prompt positions, sharing one weight tile.
+static void testTile(Byte *repacked){
+    std::mt19937 rnd(580);
+    std::vector<float> input(STRIDE*BLOCK),a(TEST_ROWS),b(TEST_ROWS);
+    for(auto &v:input)v=(float(int(rnd()%2001)-1000))/83.f;
+    float *x=nullptr,*direct=nullptr,*tiled=nullptr;
+    Quant *q=nullptr;
+    size_t size=input.size()*sizeof(float);
+    HIP(hipMalloc(&x,size)); HIP(hipMalloc(&direct,size)); HIP(hipMalloc(&tiled,size));
+    HIP(hipMalloc(&q,sizeof(Quant)*8*BLOCK));
+    HIP(hipMemcpy(x,input.data(),size,hipMemcpyHostToDevice));
+    quant8<<<dim3(H/512,1,BLOCK),128>>>(q,x);
+    mat8<H,true><<<dim3(TEST_ROWS/4,1,BLOCK),128>>>(repacked,x,q,direct,TEST_ROWS);
+    fourQ8<H><<<dim3(TEST_ROWS/4,1,BLOCK/4),128>>>(repacked,q,tiled,TEST_ROWS);
+    HIP(hipGetLastError());
+    for(int i=0;i<BLOCK;i++){
+        HIP(hipMemcpy(a.data(),direct+STRIDE*i,TEST_ROWS*sizeof(float),hipMemcpyDeviceToHost));
+        HIP(hipMemcpy(b.data(),tiled+STRIDE*i,TEST_ROWS*sizeof(float),hipMemcpyDeviceToHost));
+        for(int j=0;j<TEST_ROWS;j++)if(!std::isfinite(a[j])||a[j]!=b[j])
+            throw std::runtime_error("tiled Q8 mismatch");
+    }
+    HIP(hipFree(x)); HIP(hipFree(direct)); HIP(hipFree(tiled)); HIP(hipFree(q));
+    printf("tiled Q8 matches %d positions x %d rows\n",BLOCK,TEST_ROWS);
+}
 template<int T> void run(int n,float* dst,const float* x,Quant *q,Byte *gpu,Byte *temp) {
     std::mt19937 rnd(704+T);
     std::vector<Byte>w(TEST_ROWS*bytes<T>(n));
@@ -70,6 +94,7 @@ int main() {
         HIP(hipMalloc(&gpu,TEST_ROWS*bytes<Q8>(H)));
         HIP(hipMalloc(&temp,TEST_ROWS*bytes<Q8>(H)));
         run<Q8>(H,dst,x,q,gpu,temp);
+        testTile(temp);
         run<Q4K>(H,dst,x,q,gpu,temp);
         run<Q5K>(H,dst,x,q,gpu,temp);
         run<Q5K>(512,dst,x,q,gpu,temp);

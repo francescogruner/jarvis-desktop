@@ -8,6 +8,8 @@ Questo motore sperimentale genera testo con [Qwen4-35B-A3B](https://huggingface.
 
 - `gguf.hpp` legge i due file GGUF v3 in sola lettura. `tokenizer.hpp` esegue BPE e la conversione da e verso i byte con il vocabolario del modello.
 - `amd.hip` gestisce i tensori, la memoria, le sequenze di operazioni HIP Graph e la cache del prefisso di sistema. Conserva uno stato ricorrente e la memoria di attenzione per quel prefisso. Ogni richiesta genera nuovamente il testo. Un cambio di istruzioni ricostruisce il prefisso.
+- Il motore elabora il testo in ingresso in gruppi di 16, 4 o 1 token della stessa richiesta. Il kernel `fourQ8` legge una porzione dei pesi per quattro posizioni alla volta. Le convoluzioni temporali e lo stato ricorrente avanzano in ordine e l'attenzione resta causale. Il percorso `--serial` usa un token alla volta.
+- Quattro copie dello stato sulla GPU consentono di riprendere da un prefisso già calcolato. Il confronto richiede la corrispondenza esatta di tutti gli ID dei token precedenti. Il motore scarta la copia meno usata di recente e invalida tutte le copie se cambia il sistema. Le copie occupano in totale fino a 332,375 MiB e vivono nel processo del singolo utente. Per disattivarle usa `--no-checkpoints`.
 - `amd_ops.hpp` contiene i kernel. La rete usa quattro flussi residui, 30 strati ricorrenti e 10 di attenzione causale. Il router sceglie otto esperti e usa anche quello condiviso. La tabella degli n-grammi IQ4_NL rimane mappata dal file. Per ogni token vengono lette le 16 righe necessarie.
 - `--int8` quantizza gruppi di 32 attivazioni ed esegue prodotti scalari su byte con le istruzioni AMD. Riordina i pesi Q8 in memoria, separando scale e valori. La quantizzazione e l'ordine delle somme possono cambiare le risposte. Per confrontare i calcoli con attivazioni in virgola mobile togli l'opzione. Con `--eager` si possono studiare i singoli lanci dei kernel.
 
@@ -86,6 +88,7 @@ g++ -std=c++17 -O2 test_tokenizer.cpp -lpcre2-8 -o test_tokenizer
 GGUF_MODEL="$MODEL" python3 -m unittest test_gguf test_resident test_local_api
 python3 bench_hip.py ./jarvis-hip "$MODEL" --int8
 python3 bench_hip.py ./jarvis-hip "$MODEL" --int8 --quality
+python3 bench_prefix.py ./jarvis-hip "$MODEL"
 python3 bench_hip.py ./engine "$MODEL" --lazy
 python3 bench_hip.py ./engine "$MODEL" --lazy --quality
 ```
@@ -103,10 +106,37 @@ Ryzen AI Max+ 395 e Radeon 8060S, Linux. Un processo alla volta con limite CPU d
 | HIP con prodotti per gli esperti | 37,22 | 29,45 | 688 |
 | HIP INT8 | 40,74 | 32,46 | 626 |
 | HIP INT8 con protocollo chat, seconda prova | 40,77 | 32,48 | 625 |
+| HIP INT8 con ingresso in blocchi (hip7) | 40,77 | 37,45 | 257 |
+| HIP INT8 con blocchi e cache dei prefissi (hip8) | 40,72 | 37,08 | 258 |
 | C11 con llama.cpp e Vulkan | 50,57 | 48,65 | 93 |
 
-[Scarica i tempi per ciascuna risposta](hip.csv). Le prime tre versioni HIP sono passaggi di sviluppo. Le due serie finali HIP usano gli stessi kernel e lo stesso protocollo a righe durante il benchmark. La seconda build aggiunge anche la modalità chat. Sono misure locali su pochi casi. Il picco HIP della prima serie finale è 42,49 token/s. I tempi di avvio osservati sono stati 12,26 e 12,51 secondi per HIP e 22,01 secondi per Vulkan. Il livello di cache del sistema operativo può influire.
+[Scarica i tempi per ciascuna risposta](hip.csv). Le prime tre versioni HIP sono passaggi di sviluppo. Le serie hip-int8 e hip-int8-2 usano gli stessi kernel e lo stesso protocollo a righe durante il benchmark. La seconda build aggiunge anche la modalità chat. Sono misure locali su pochi casi. Il picco HIP della serie hip-int8 è 42,49 token/s. I tempi di avvio osservati sono stati tra 11,47 e 13,02 secondi per le quattro ultime serie HIP e 22,01 secondi per Vulkan. Il livello di cache del sistema operativo può influire.
 
 Nel [test in italiano](italiano.py) si richiede un oggetto JSON preciso con le chiavi indicate, fino a 64 token. HIP INT8 ha risolto 10 casi su 12, Vulkan 11 su 12. Entrambi hanno sbagliato il calcolo di un orario. HIP ha anche dedotto erroneamente quante lettere erano state lette conoscendo solo il numero dei resi. Il test è piccolo e non misura la qualità generale del modello.
 
-Per una conversazione il collo di bottiglia più evidente è il tempo al primo token. Il motore elabora ancora il testo in ingresso un token alla volta. Un prossimo esperimento utile è elaborare più token di ingresso insieme e verificare separatamente il costo per token generato.
+### Quanto tempo risparmia il riuso delle istruzioni
+
+Con il test [bench_prefix.py](bench_prefix.py) abbiamo alternato classificazione e dialogo sullo stesso modello residente. Le tre varianti condividono il prefisso di sistema. Su cinque classificazioni con istruzioni già viste, cambiando la domanda finale, la mediana al primo token è stata di 1.781 ms in serie, 611 ms con ingresso in blocchi e 210 ms con blocchi e cache. La cache ha evitato di rielaborare 64 token per ciascuna delle cinque richieste. Questi tempi misurano il primo token del classificatore, prima della risposta vocale.
+
+Il test confronta tutti i token generati e il motivo di arresto per 11 richieste, tra cui una modifica all'inizio e una domanda lunga che causa l'espulsione dalla cache. Tutti gli 11 risultati coincidevano nelle tre modalità sul file provato. Il confronto fra hip-int8-2 e hip8 sui cinque casi di velocità ha restituito gli stessi token. Queste verifiche non provano equivalenza con i pesi originali in alta precisione. Per questa serie il processo era limitato al 100% di CPU. Una prima serie è stata interrotta per temperatura. Abbiamo atteso il raffreddamento fra un caricamento e l'altro.
+
+### Pesi attivi per token
+
+Per il file provato abbiamo conteggiato i byte logici dal GGUF e dal campo `weights` di avvio. Partendo da 23.033.211.392 byte, escludiamo la matrice di embedding (349.634.560 byte) tranne una riga di 1.408 byte. Dei 20.149.436.416 byte degli esperti attiviamo 8/256 per strato, pari a 629.669.888 byte. Aggiungiamo 16 righe di 72 byte dalla tabella esterna. Il totale è **3.163.812.864 byte per token**. Non è una misura dei trasferimenti fisici. Esclude il traffico delle attivazioni, della cache e delle letture ripetute.
+
+Se ogni token richiedesse una nuova lettura completa dei pesi attivi dalla RAM, 200 token/s richiederebbero 633 GB/s. Il massimo teorico con [interfaccia da 256 bit](https://www.amd.com/en/products/processors/laptop/ryzen/ai-300-series/amd-ryzen-ai-max-plus-395.html) e [LPDDR5X a 8.000 MT/s](https://www.bee-link.com/products/beelink-gtr9-pro-amd-ryzen-ai-max-395) è 256 GB/s. Per superare quel limite con lo stesso modello occorre riusare i pesi su più posizioni, ad esempio verificando insieme più token proposti in anticipo.
+
+### Confronto separato con la previsione di più token
+
+Il [risultato pubblicato da sudoingX sulla Radeon 8060S](https://github.com/sudoingX/qwen4-35b-mtp/blob/master/strix-halo/README.md) riguarda un modello Q8_0, un ramo Vulkan modificato e una prova di codice. [Basalt](https://github.com/jesdga95/basalt/blob/main/docs/models/qwen4-35b-a3b.md) usa un percorso dedicato a Blackwell. Abbiamo verificato sul nostro hardware quanto aiuta variare il numero di token proposti in anticipo dalla testa MTP. I risultati seguenti riguardano **llama-server Vulkan** con il GGUF UD-Q4_K_M. Il motore HIP qui sopra esegue soltanto il modello principale.
+
+| Massimo di token anticipati | Aurore | Biblioteca | Elenco | Mediana dei tre | Python |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 0 | 51,69 | 51,50 | 52,43 | 51,69 | 52,08 |
+| 2 | 64,76 | 58,90 | 90,68 | **64,76** | 76,73 |
+| 3 | 53,64 | 43,55 | 98,76 | 53,64 | 69,14 |
+| 4 | 48,21 | 42,12 | 83,68 | 48,21 | 59,71 |
+
+[Misure e conteggi dei token accettati](mtp.csv). I valori in token/s provengono da `timings.predicted_per_second` del server, con una sola richiesta in corso. Ogni configurazione è stata provata una volta, in ordine 3, 4, 2, 0. Le risposte libere possono variare. Per l'elenco, con tre proposte, il modello ha accettato 69 token su 78. Per il racconto ne ha accettati 35 su 174. Tutte le configurazioni hanno risolto 11 dei 12 casi italiani. Non abbiamo misurato un vantaggio generale nell'aumentare la lunghezza della proposta.
+
+Per ripetere la prova servono il server della stessa revisione Vulkan indicata nella [guida C11](README.md) e un solo processo alla volta. Le opzioni comuni sono `-c 1024 -np 1 -ngl 99 -fa on -t 2 -tb 2 --no-warmup --lazy-mode on --fit off`. Si aggiungono `--spec-type draft-mtp --spec-draft-n-max N` oppure `--spec-type none`. Le richieste vanno a `/completion`, con temperatura 0, seed 42, `cache_prompt=false` e la stessa formattazione ChatML senza ragionamento del motore HIP. I primi cinque testi sono in [bench_hip.py](bench_hip.py). Il sesto, con un limite di 384 token, è «Scrivi in Python la funzione is_prime con docstring, spiegazione ed esempi di test in italiano.». Il limite CPU del processo di prova era del 115%. I tempi della tabella precedente sono calcolati dal nostro processo, con la cache di sistema attiva. Le due serie vanno lette separatamente.

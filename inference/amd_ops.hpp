@@ -13,6 +13,8 @@ using Byte = unsigned char;
 namespace rdna {
 enum { F32=0, F16=1, Q8=8, Q4K=12, Q5K=13, Q6K=14, IQNL=20, IQXS=23, BF16=30 };
 constexpr int H=2048, N=4*H, A=4096, V=248320, MAXCTX=512;
+// Scratch stride for neighboring positions in a single prompt.
+constexpr int STRIDE=9*H, BLOCK=16;
 struct Step { int pos,id; Byte ple[16*72]; };
 struct Pick { float score; int id; };
 struct Routes { int index[8]; float coeff[8]; };
@@ -96,12 +98,14 @@ template<int T> DEV float dot(const Byte* w,const float* x,int n) {
     return sum32(s);
 }
 template<int T> __global__ void gemv(const Byte* w,const float* x,float* y,int n,int rows) {
+    x+=blockIdx.z*STRIDE; y+=blockIdx.z*STRIDE;
     int r=blockIdx.x*4+threadIdx.x/32;
     if(r>=rows)return;
     float v=dot<T>(w+size_t(r)*bytes<T>(n),x,n);
     if(!(threadIdx.x&31))y[r]=v;
 }
 __global__ void select8(const float* logits,Routes* routes){
+    logits+=blockIdx.z*STRIDE; routes+=blockIdx.z;
     int i=threadIdx.x;
     float v=logits[i];
     __shared__ Pick tops[8];
@@ -124,6 +128,7 @@ __global__ void select8(const float* logits,Routes* routes){
     if(!i)for(int k=0;k<8;k++)routes->coeff[k]/=den;
 }
 __global__ void combineExperts(float* h,const float* y,const Routes* rt,const float *shared,const float *inject){
+    h+=blockIdx.z*STRIDE; y+=blockIdx.z*STRIDE; rt+=blockIdx.z; shared+=blockIdx.z*STRIDE; inject+=blockIdx.z*STRIDE;
     int i=blockDim.x*blockIdx.x+threadIdx.x;
     float v=y[8*H+i]*sig(shared[0]);
     #pragma unroll
@@ -131,6 +136,7 @@ __global__ void combineExperts(float* h,const float* y,const Routes* rt,const fl
     for(int k=0;k<4;k++)h[k*H+i]+=2*sig(inject[k])*v;
 }
 __global__ void embed(const Byte *words,const Step *p,float *h,float *e) {
+    p+=blockIdx.z; h+=blockIdx.z*STRIDE; e+=blockIdx.z*STRIDE;
     int i=blockIdx.x*blockDim.x+threadIdx.x;
     auto row=words+size_t(p->id)*bytes<Q5K>(H);
     float v=unpack<Q5K>(row,i);
@@ -138,6 +144,7 @@ __global__ void embed(const Byte *words,const Step *p,float *h,float *e) {
     for(int k=0;k<4;k++)h[k*H+i]=v;
 }
 __global__ void norm4(float *out,const float *x,const float *weight){
+    out+=blockIdx.z*STRIDE; x+=blockIdx.z*STRIDE;
     int t=threadIdx.x,b=blockIdx.x*H+t;
     float ss=0;
     for(int j=b;j<b+H;j+=256)ss+=x[j]*x[j];
@@ -145,21 +152,25 @@ __global__ void norm4(float *out,const float *x,const float *weight){
     for(int j=b;j<b+H;j+=256)out[j]=x[j]*r*weight[j];
 }
 __global__ void hcLow(float* x){
+    x+=blockIdx.z*STRIDE;
     int i=threadIdx.x;
     float a=x[i]*.25f;
     x[i]=i<256?swish(a):a;
 }
 __global__ void mix(float* out,const float* x,const float* gates){
+    out+=blockIdx.z*STRIDE; x+=blockIdx.z*STRIDE; gates+=blockIdx.z*STRIDE;
     int i=blockIdx.x*blockDim.x+threadIdx.x;
     float a=0;
     for(int j=i;j<N;j+=H)a+=x[j]*sig(gates[j]);
     out[i]=a*.25f;
 }
 __global__ void inject4(float *h,const float* y,const float* inject){
+    h+=blockIdx.z*STRIDE; y+=blockIdx.z*STRIDE; inject+=blockIdx.z*STRIDE;
     int i=blockIdx.x*blockDim.x+threadIdx.x;
     for(int j=0;j<4;j++)h[j*H+i]+=2*sig(inject[j])*y[i];
 }
 __global__ void pleValue(float* v,const float* k,const float* q,const float* val) {
+    v+=blockIdx.z*STRIDE; k+=blockIdx.z*STRIDE; q+=blockIdx.z*STRIDE; val+=blockIdx.z*STRIDE;
     int i=blockIdx.x*H+threadIdx.x;
     float a=0;
     for(int j=i;j<i+H;j+=256)a+=k[j]*q[j];
@@ -167,13 +178,16 @@ __global__ void pleValue(float* v,const float* k,const float* q,const float* val
     float g=sig(a==0?0:copysignf(sqrtf(fmaxf(fabsf(a),1e-6f)),a));
     for(int j=i;j<i+H;j+=256)v[j]=val[j%H]*g;
 }
-__global__ void pleConv(float* h,const float* v,const float* norm,float* hist,const __half *w,const Step* p) {
-    int i=blockIdx.x*blockDim.x+threadIdx.x;
-    int slot=p->pos%9;
-    float x=norm[i],r=__half2float(w[i*4+3])*x;
-    for(int j=0;j<3;j++)r+=hist[((slot+3*j)%9)*N+i]*__half2float(w[4*i+j]);
-    hist[slot*N+i]=x;
-    h[i]+=v[i]+swish(r);
+__global__ void pleConv(float* h,const float* v,const float* norm,float* hist,const __half *w,const Step* p,int count) {
+    for(int t=0;t<count;t++){
+        int i=blockIdx.x*blockDim.x+threadIdx.x;
+        int slot=p->pos%9;
+        float x=norm[i],r=__half2float(w[i*4+3])*x;
+        for(int j=0;j<3;j++)r+=hist[((slot+3*j)%9)*N+i]*__half2float(w[4*i+j]);
+        hist[slot*N+i]=x;
+        h[i]+=v[i]+swish(r);
+        if(t+1<count){ h+=STRIDE; v+=STRIDE; norm+=STRIDE; p+=1; }
+    }
 }
 // Separate the scales from the signed weights once at load time. Each wave
 // can then fetch 512 bytes with aligned vector loads instead of 34-byte strides.
@@ -188,6 +202,7 @@ DEV int qbyte(float f,float s){
     return __float2int_rn(f*s)&255;
 }
 __global__ void quant8(Quant *tmp,const float* x) {
+    tmp+=blockIdx.z*8; x+=blockIdx.z*STRIDE;
     int t=blockIdx.x*128+threadIdx.x;
     float4 v=reinterpret_cast<const float4*>(x)[t];
     float top=fmaxf(fmaxf(fabsf(v.x),fabsf(v.y)),fmaxf(fabsf(v.z),fabsf(v.w)));
@@ -203,6 +218,7 @@ DEV int dp(int a,int b,int c){
 }
 template<int IN,bool DOT> __global__ void mat8(const Byte *weights,const float* x,
                                                const Quant *q,float *y,int rows){
+    x+=blockIdx.z*STRIDE; q+=blockIdx.z*8; y+=blockIdx.z*STRIDE;
     int r=blockIdx.x*4+threadIdx.x/32,l=threadIdx.x&31;
     if(r>=rows)return;
     auto d=reinterpret_cast<const __half*>(weights)+size_t(r)*(IN/32);
@@ -232,44 +248,51 @@ template<int IN,bool DOT> __global__ void mat8(const Byte *weights,const float* 
 
 // Linear attention. Each wave updates a column of the 128x128 delta state.
 __global__ void temporal(float* a,float *history,const float *w,const float *ba,
-                         const float *decay,const float *bias,float *params){
-    int i=blockDim.x*blockIdx.x+threadIdx.x;
-    float x0=history[i],x1=history[i+N],x2=history[i+N*2],x3=a[i];
-    float u=swish(x0*w[i*4]+x1*w[i*4+1]+x2*w[i*4+2]+x3*w[i*4+3]);
-    history[i]=x1;history[i+N]=x2;history[i+N*2]=x3;
-    if(i<A)u/=fmaxf(sqrtf(reduce<128>(u*u)),1e-6f);
-    a[i]=u;
-    if(i<32){
-        params[i]=sig(ba[i]);
-        float t=ba[32+i]+bias[i];
-        params[32+i]=expf(decay[i]*(fmaxf(0,t)+log1pf(expf(-fabsf(t)))));
+                         const float *decay,const float *bias,float *params,int count) {
+    for(int t=0;t<count;t++){
+        int i=blockDim.x*blockIdx.x+threadIdx.x;
+        float x0=history[i],x1=history[i+N],x2=history[i+N*2],x3=a[i];
+        float u=swish(x0*w[i*4]+x1*w[i*4+1]+x2*w[i*4+2]+x3*w[i*4+3]);
+        history[i]=x1;history[i+N]=x2;history[i+N*2]=x3;
+        if(i<A)u/=fmaxf(sqrtf(reduce<128>(u*u)),1e-6f);
+        a[i]=u;
+        if(i<32){
+            params[i]=sig(ba[i]);
+            float t=ba[32+i]+bias[i];
+            params[32+i]=expf(decay[i]*(fmaxf(0,t)+log1pf(expf(-fabsf(t)))));
+        }
+        if(t+1<count){ a+=STRIDE; ba+=STRIDE; params+=STRIDE; }
     }
 }
-__global__ void delta(float *s,const float* a,const float* params,float* out) {
-    int col=blockIdx.x*4+threadIdx.x/32,h=col/128,l=threadIdx.x&31;
-    const float* q=a+(h%16)*128;
-    const float* k=q+H;
-    float d=params[h+32];
-    float state[4],r=0;
-    #pragma unroll
-    for(int j=0;j<4;j++) {
-        int i=j*32+l;
-        state[j]=s[col*128+i]*d;
-        r+=state[j]*k[i];
+__global__ void delta(float *s,const float* a,const float* params,float* out,int count) {
+    for(int t=0;t<count;t++){
+        int col=blockIdx.x*4+threadIdx.x/32,h=col/128,l=threadIdx.x&31;
+        const float* q=a+(h%16)*128;
+        const float* k=q+H;
+        float d=params[h+32];
+        float state[4],r=0;
+        #pragma unroll
+        for(int j=0;j<4;j++) {
+            int i=j*32+l;
+            state[j]=s[col*128+i]*d;
+            r+=state[j]*k[i];
+        }
+        float residual=(a[A+col]-sum32(r))*params[h];
+        float y=0;
+        #pragma unroll
+        for(int j=0;j<4;j++) {
+            int i=j*32+l;
+            float f=fmaf(k[i],residual,state[j]);
+            s[col*128+i]=f;
+            y+=f*q[i];
+        }
+        y=sum32(y);
+        if(!l)out[col]=y*rsqrtf(128.f);
+        if(t+1<count){ a+=STRIDE; params+=STRIDE; out+=STRIDE; }
     }
-    float residual=(a[A+col]-sum32(r))*params[h];
-    float y=0;
-    #pragma unroll
-    for(int j=0;j<4;j++) {
-        int i=j*32+l;
-        float f=fmaf(k[i],residual,state[j]);
-        s[col*128+i]=f;
-        y+=f*q[i];
-    }
-    y=sum32(y);
-    if(!l)out[col]=y*rsqrtf(128.f);
 }
 __global__ void headGate(float *out,const float* z,const float* weight) {
+    out+=blockIdx.z*STRIDE; z+=blockIdx.z*STRIDE;
     int i=blockIdx.x*128+threadIdx.x;
     float x=out[i];
     out[i]=x*rsqrtf(reduce<128>(x*x)/128+1e-6f)*weight[threadIdx.x]*sig(z[i]);
@@ -278,6 +301,7 @@ __global__ void headGate(float *out,const float* z,const float* weight) {
 // indexers are unnecessary when the context fits inside their top-k.
 __global__ void rope(float* q,const float* k,const float* v,float* memory,
                      const float* qnorm,const float* knorm,const Step* p) {
+    q+=blockIdx.z*STRIDE; k+=blockIdx.z*STRIDE; v+=blockIdx.z*STRIDE; p+=blockIdx.z;
     int i=threadIdx.x,h=blockIdx.x,pos=p->pos;
     bool query=h<16;
     float *dst=query?q+h*512:memory+pos*1024+(h-16)*256;
@@ -296,6 +320,7 @@ __global__ void rope(float* q,const float* k,const float* v,float* memory,
     if(!query)dst[512+i]=v[j];
 }
 __global__ void scores(const float *q,const float *memory,float *a,const Step *p){
+    q+=blockIdx.z*STRIDE; a+=blockIdx.z*STRIDE; p+=blockIdx.z;
     int h=blockIdx.y,t=blockIdx.x*4+threadIdx.x/32,l=threadIdx.x&31;
     if(t>p->pos)return;
     const float* key=memory+t*1024+(h/8)*256;
@@ -305,6 +330,7 @@ __global__ void scores(const float *q,const float *memory,float *a,const Step *p
     if(!l)a[h*MAXCTX+t]=x/16;
 }
 __global__ void attend(float* out,const float *q,const float* mem,const float *scores,const Step *p){
+    out+=blockIdx.z*STRIDE; q+=blockIdx.z*STRIDE; scores+=blockIdx.z*STRIDE; p+=blockIdx.z;
     int h=blockIdx.x,l=threadIdx.x,n=p->pos+1;
     __shared__ float prob[MAXCTX];
     __shared__ float tmp[8];
@@ -419,6 +445,7 @@ template<int T> DEV float kprod(const Byte* __restrict__ row,const Quant* __rest
     return sum32(total);
 }
 __global__ void quantRoutes(Quant *tmp,const float* x) {
+    tmp+=blockIdx.z*8; x+=blockIdx.z*STRIDE;
     int t=threadIdx.x;
     x+=blockIdx.x*512;
     tmp+=blockIdx.x;
@@ -433,6 +460,8 @@ __global__ void quantRoutes(Quant *tmp,const float* x) {
 // Eight routed experts run in one launch. The ninth is the shared Q8 projection.
 template<int T,bool DOWN> __global__ void experts(const Byte* w,const Byte* up,const Byte* sw,
            const Byte* su,const float* x,float* y,const Routes* routes,const Quant* quant) {
+    x+=blockIdx.z*STRIDE; y+=blockIdx.z*STRIDE; routes+=blockIdx.z;
+    if(quant)quant+=blockIdx.z*8;
     constexpr int n=DOWN?512:H, rows=DOWN?H:512;
     int k=blockIdx.y,r=blockIdx.x*4+threadIdx.x/32;
     auto input=x+(DOWN?k*n:0);
@@ -453,6 +482,7 @@ namespace rdna {
 
 // Low-output projections otherwise leave most SIMD units idle.
 __global__ void splitHC(const Byte* weights,const Quant *q,float *y,int rows) {
+    q+=blockIdx.z*8; y+=blockIdx.z*STRIDE;
     auto d=reinterpret_cast<const __half*>(weights)+blockIdx.x*256;
     auto packed=reinterpret_cast<const int4*>(weights+size_t(rows)*512)+blockIdx.x*512;
     float total=0;
@@ -465,6 +495,7 @@ __global__ void splitHC(const Byte* weights,const Quant *q,float *y,int rows) {
     if(!threadIdx.x)y[blockIdx.x]=blockIdx.x<256?swish(total):total;
 }
 __global__ void routerDot(const float *w,const float *s,const float *x,float *g){
+    x+=blockIdx.z*STRIDE; g+=blockIdx.z*STRIDE;
     const auto a=reinterpret_cast<const float4*>(blockIdx.x<256?w+blockIdx.x*H:s);
     const auto b=reinterpret_cast<const float4*>(x);
     float t=0;
@@ -475,5 +506,34 @@ __global__ void routerDot(const float *w,const float *s,const float *x,float *g)
     }
     t=reduce<128>(t);
     if(!threadIdx.x)g[blockIdx.x]=t;
+}
+}
+
+// Apply one Q8 weight tile to four adjacent positions. Accumulation order
+// within each wave matches mat8 so that direct and tiled paths can be compared.
+namespace rdna {
+template<int IN> __global__ void fourQ8(const Byte *weights,const Quant *q,float *y,int rows){
+    int r=blockIdx.x*4+threadIdx.x/32,l=threadIdx.x&31;
+    if(r>=rows)return;
+    auto d=reinterpret_cast<const __half*>(weights)+size_t(r)*(IN/32);
+    auto packed=weights+size_t(rows)*(IN/16)+size_t(r)*IN;
+    int first=4*blockIdx.z;
+    float total[4]{};
+    for(int j=l;j<IN/16;j+=32){
+        int4 a=reinterpret_cast<const int4*>(packed)[j];
+        float w=__half2float(d[j/2]);
+        #pragma unroll
+        for(int p=0;p<4;p++){
+            auto u=q+8*(first+p);
+            int4 b=reinterpret_cast<const int4*>(u->data)[j];
+            int v=dp(a.w,b.w,dp(a.z,b.z,dp(a.y,b.y,dp(a.x,b.x,0))));
+            total[p]+=v*(w*u->scale[j/2]);
+        }
+    }
+    #pragma unroll
+    for(int p=0;p<4;p++){
+        float value=sum32(total[p]);
+        if(!l)y[STRIDE*(first+p)+r]=value;
+    }
 }
 }

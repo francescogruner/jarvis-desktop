@@ -35,7 +35,9 @@ struct Decoder {
     const Tensor &table;
     vector<int64_t> factors,offsets,sizes;
     hipStream_t stream=nullptr;
-    hipGraphExec_t graphs[2]{};
+    hipGraphExec_t graphs[4]{};
+    int batch=1;
+    bool tiled=true;
     bool eager,fast;
     Byte* staging;
     Quant* quant;
@@ -67,16 +69,16 @@ struct Decoder {
         auto begin=uintptr_t(table.data)&~uintptr_t(4095);
         madvise((void*)begin,table.bytes+uintptr_t(table.data)-begin,MADV_RANDOM);
         HIP(hipStreamCreateWithFlags(&stream,hipStreamNonBlocking));
-        step=mem.get<Step>();
-        staging=mem.get<Byte>(32u<<20);quant=mem.get<Quant>(8);
+        step=mem.get<Step>(BLOCK);
+        staging=mem.get<Byte>(32u<<20);quant=mem.get<Quant>(8*BLOCK);
         picks=mem.get<Pick>(256);
-        rt=mem.get<Routes>();
+        rt=mem.get<Routes>(BLOCK);
         state=mem.get<float>(STATE);backup=mem.get<float>(STATE);
-        h=mem.get<float>(N);xn=mem.get<float>(N);lo=mem.get<float>(288);
-        gate=mem.get<float>(N);x=mem.get<float>(H);y=mem.get<float>(H);
-        qkv=mem.get<float>(3*A);att=mem.get<float>(A);buf=mem.get<float>(N*2);
-        g=mem.get<float>(512);prob=mem.get<float>(16*MAXCTX);
-        proj=mem.get<float>(9*H);logits=mem.get<float>(V);
+        h=mem.get<float>(STRIDE*BLOCK);xn=mem.get<float>(STRIDE*BLOCK);lo=mem.get<float>(STRIDE*BLOCK);
+        gate=mem.get<float>(STRIDE*BLOCK);x=mem.get<float>(STRIDE*BLOCK);y=mem.get<float>(STRIDE*BLOCK);
+        qkv=mem.get<float>(STRIDE*BLOCK);att=mem.get<float>(STRIDE*BLOCK);buf=mem.get<float>(STRIDE*BLOCK);
+        g=mem.get<float>(STRIDE*BLOCK);prob=mem.get<float>(STRIDE*BLOCK);
+        proj=mem.get<float>(STRIDE*BLOCK);logits=mem.get<float>(V);
         HIP(hipMemset(step,0,sizeof(Step)));HIP(hipMemset(state,0,STATE*4));
         HIP(hipMemset(lo,0,288*4));
         HIP(hipDeviceSynchronize());
@@ -84,10 +86,10 @@ struct Decoder {
         forward(true);
         HIP(hipStreamSynchronize(stream));
         HIP(hipGetLastError());
-        if(!eager)for(int tail=0;tail<2;tail++){
+        if(!eager)for(int tail=0;tail<4;tail++){
             hipGraph_t graph=nullptr;
             HIP(hipStreamBeginCapture(stream,hipStreamCaptureModeThreadLocal));
-            forward(tail!=0);
+            forward(tail==1,tail==3?BLOCK:tail==2?4:1);
             HIP(hipStreamEndCapture(stream,&graph));
             HIP(hipGraphInstantiate(&graphs[tail],graph,nullptr,nullptr,0));
             HIP(hipGraphDestroy(graph));
@@ -132,27 +134,28 @@ struct Decoder {
     template<int T=Q8> void mv(const string& name,const float *src,float *dst,unsigned n,unsigned rows,bool vector=false){
         auto w=weight(name,T,vector?Dim{n}:Dim{n,rows},T==Q8);
         if constexpr(T==Q8){
-            if(fast&&n>=512)quant8<<<n/512,128,0,stream>>>(quant,src);
-            if(n==256)mat8<256,false><<<rows/4,128,0,stream>>>(w,src,quant,dst,rows);
+            if(fast&&n>=512)quant8<<<dim3(n/512,1,batch),128,0,stream>>>(quant,src);
+            if(n==256)mat8<256,false><<<dim3(rows/4,1,batch),128,0,stream>>>(w,src,quant,dst,rows);
             else if(n==2048)packed<2048>(w,src,dst,rows);
             else if(n==4096)packed<4096>(w,src,dst,rows);
             else if(n==8192){
-                if(fast)splitHC<<<rows,256,0,stream>>>(w,quant,dst,rows);
+                if(fast)splitHC<<<dim3(rows,1,batch),256,0,stream>>>(w,quant,dst,rows);
                 else packed<8192>(w,src,dst,rows);
             }
             else throw runtime_error("unsupported Q8 dimension");
-        }else gemv<T><<<(rows+3)/4,128,0,stream>>>(w,src,dst,n,rows);
+        }else gemv<T><<<dim3((rows+3)/4,1,batch),128,0,stream>>>(w,src,dst,n,rows);
     }
     template<int D> void packed(const Byte* w,const float* src,float* dst,int rows){
-        if(fast)mat8<D,true><<<(rows+3)/4,128,0,stream>>>(w,src,quant,dst,rows);
-        else mat8<D,false><<<(rows+3)/4,128,0,stream>>>(w,src,quant,dst,rows);
+        if(fast&&batch>=4)fourQ8<D><<<dim3((rows+3)/4,1,batch/4),128,0,stream>>>(w,quant,dst,rows);
+        else if(fast)mat8<D,true><<<dim3((rows+3)/4,1,batch),128,0,stream>>>(w,src,quant,dst,rows);
+        else mat8<D,false><<<dim3((rows+3)/4,1,batch),128,0,stream>>>(w,src,quant,dst,rows);
     }
     void mix4(const string& key,bool last=false){
-        norm4<<<4,256,0,stream>>>(xn,h,f32(key+"norm.weight",{N}));
+        norm4<<<dim3(4,1,batch),256,0,stream>>>(xn,h,f32(key+"norm.weight",{N}));
         mv(key+(last?"down.weight":"down_inject.weight"),xn,lo,N,last?256:260);
-        if(!fast)hcLow<<<1,288,0,stream>>>(lo);
+        if(!fast)hcLow<<<dim3(1,1,batch),288,0,stream>>>(lo);
         mv(key+"up.weight",lo,gate,256,N);
-        mix<<<8,256,0,stream>>>(x,xn,gate);
+        mix<<<dim3(8,1,batch),256,0,stream>>>(x,xn,gate);
     }
     template<int T,bool DOWN> void expert(){
         constexpr unsigned n=DOWN?512:H,m=DOWN?H:512;
@@ -162,15 +165,15 @@ struct Decoder {
         const Byte *u=DOWN?nullptr:weight("ffn_up_exps.weight",T,{n,m,256});
         const Byte *su=DOWN?nullptr:weight("ffn_up_shexp.weight",Q8,{n,m});
         if(fast){
-            if constexpr(DOWN)quantRoutes<<<8,128,0,stream>>>(quant,buf);
-            else quant8<<<4,128,0,stream>>>(quant,x);
+            if constexpr(DOWN)quantRoutes<<<dim3(8,1,batch),128,0,stream>>>(quant,buf);
+            else quant8<<<dim3(4,1,batch),128,0,stream>>>(quant,x);
         }
-        experts<T,DOWN><<<dim3(m/4,9),128,0,stream>>>(w,u,sw,su,DOWN?buf:x,DOWN?proj:buf,rt,fast?quant:nullptr);
+        experts<T,DOWN><<<dim3(m/4,9,batch),128,0,stream>>>(w,u,sw,su,DOWN?buf:x,DOWN?proj:buf,rt,fast?quant:nullptr);
     }
     void moe(){
-        routerDot<<<257,128,0,stream>>>(f32("ffn_gate_inp.weight",{H,256}),
+        routerDot<<<dim3(257,1,batch),128,0,stream>>>(f32("ffn_gate_inp.weight",{H,256}),
             f32("ffn_gate_inp_shexp.weight",{H}),x,g);
-        select8<<<1,256,0,stream>>>(g,rt);
+        select8<<<dim3(1,1,batch),256,0,stream>>>(g,rt);
         switch(file.at(prefix+"ffn_gate_exps.weight").type){
             case IQXS:expert<IQXS,false>();break;
             case Q4K:expert<Q4K,false>();break;
@@ -182,11 +185,12 @@ struct Decoder {
             case Q6K:expert<Q6K,true>();break;
             default:throw runtime_error("unsupported expert down format");
         }
-        combineExperts<<<8,256,0,stream>>>(h,proj,rt,g+256,lo+256);
+        combineExperts<<<dim3(8,1,batch),256,0,stream>>>(h,proj,rt,g+256,lo+256);
     }
-    void forward(bool tail){
+    void forward(bool tail,int width=1){
+        batch=width;
         prefix="";
-        embed<<<8,256,0,stream>>>(weight("token_embd.weight",Q5K,{H,V}),step,h,y);
+        embed<<<dim3(8,1,batch),256,0,stream>>>(weight("token_embd.weight",Q5K,{H,V}),step,h,y);
         float *hist=state,*ssm=hist+9*N,*kv=ssm+30*(A*128+3*N);
         for(int layer=0;layer<40;layer++){
             prefix="blk."+std::to_string(layer)+".";
@@ -194,35 +198,35 @@ struct Decoder {
                 // The embedding from step must survive layer 0. Keep it in y.
                 mv<BF16>("ple_key.weight",y,gate,H,N);
                 mv<BF16>("ple_value.weight",y,x,H,H);
-                norm4<<<4,256,0,stream>>>(gate,gate,f32("ple_norm_key.weight",{N}));
-                norm4<<<4,256,0,stream>>>(xn,h,f32("ple_norm_query.weight",{N}));
-                pleValue<<<4,256,0,stream>>>(buf,gate,xn,x);
-                norm4<<<4,256,0,stream>>>(xn,buf,f32("ple_norm_conv.weight",{N}));
+                norm4<<<dim3(4,1,batch),256,0,stream>>>(gate,gate,f32("ple_norm_key.weight",{N}));
+                norm4<<<dim3(4,1,batch),256,0,stream>>>(xn,h,f32("ple_norm_query.weight",{N}));
+                pleValue<<<dim3(4,1,batch),256,0,stream>>>(buf,gate,xn,x);
+                norm4<<<dim3(4,1,batch),256,0,stream>>>(xn,buf,f32("ple_norm_conv.weight",{N}));
                 auto conv=reinterpret_cast<const __half*>(weight("ple_conv1d.weight",F16,{4,N}));
-                pleConv<<<32,256,0,stream>>>(h,buf,xn,hist,conv,step);
+                pleConv<<<32,256,0,stream>>>(h,buf,xn,hist,conv,step,batch);
             }
             mix4("hc_attn_");
             if(layer%4!=3){
                 mv("attn_qkv_gate.weight",x,qkv,H,3*A);
                 mv("ssm_beta_alpha.weight",x,g,H,64);
                 temporal<<<64,128,0,stream>>>(qkv,ssm,f32("ssm_conv1d.weight",{4,N}),g,
-                    f32("ssm_a",{32}),f32("ssm_dt.bias",{32}),g+64);
-                delta<<<A/4,128,0,stream>>>(ssm+3*N,qkv,g+64,att);
-                headGate<<<32,128,0,stream>>>(att,qkv+N,f32("ssm_norm.weight",{128}));
+                    f32("ssm_a",{32}),f32("ssm_dt.bias",{32}),g+64,batch);
+                delta<<<A/4,128,0,stream>>>(ssm+3*N,qkv,g+64,att,batch);
+                headGate<<<dim3(32,1,batch),128,0,stream>>>(att,qkv+N,f32("ssm_norm.weight",{128}));
                 ssm+=3*N+A*128;
                 mv("ssm_out.weight",att,buf,A,H);
             }else{
                 mv("attn_q.weight",x,qkv,H,N);
                 mv("attn_k.weight",x,qkv+N,H,512);
                 mv("attn_v.weight",x,qkv+N+512,H,512);
-                rope<<<18,256,0,stream>>>(qkv,qkv+N,qkv+N+512,kv,
+                rope<<<dim3(18,1,batch),256,0,stream>>>(qkv,qkv+N,qkv+N+512,kv,
                      f32("attn_q_norm.weight",{256}),f32("attn_k_norm.weight",{256}),step);
-                scores<<<dim3(MAXCTX/4,16),128,0,stream>>>(qkv,kv,prob,step);
-                attend<<<16,256,0,stream>>>(att,qkv,kv,prob,step);
+                scores<<<dim3(MAXCTX/4,16,batch),128,0,stream>>>(qkv,kv,prob,step);
+                attend<<<dim3(16,1,batch),256,0,stream>>>(att,qkv,kv,prob,step);
                 kv+=MAXCTX*1024;
                 mv("attn_output.weight",att,buf,A,H);
             }
-            inject4<<<8,256,0,stream>>>(h,buf,lo+256);
+            inject4<<<dim3(8,1,batch),256,0,stream>>>(h,buf,lo+256);
             mix4("hc_ffn_");
             moe();
         }
@@ -234,8 +238,7 @@ struct Decoder {
             winner<<<1,256,0,stream>>>(picks);
         }
     }
-    Pick evaluate(const vector<int>& ids,int pos,bool tail){
-        Step s{};
+    void fill(Step& s,const vector<int>& ids,int pos){
         s.pos=pos;
         if(pos<0||pos>=MAXCTX)throw runtime_error("position");
         s.id=ids.at(pos);
@@ -249,28 +252,83 @@ struct Decoder {
             size_t row=offsets[i]+hash%sizes[i];
             std::memcpy(s.ple+i*72,table.data+row*72,72);
         }
-        HIP(hipMemcpyAsync(step,&s,sizeof(s),hipMemcpyHostToDevice,stream));
-        if(eager)forward(tail);
-        else HIP(hipGraphLaunch(graphs[tail],stream));
+    }
+    void prefill(const vector<int>& ids,int pos,int end){
+        while(pos<end){
+            int count=tiled?(end-pos>=BLOCK?BLOCK:end-pos>=4?4:1):1;
+            evaluate(ids,pos,false,count);
+            pos+=count;
+        }
+    }
+    Pick evaluate(const vector<int>& ids,int pos,bool tail,int count=1){
+        Step s[BLOCK];
+        if((count!=1&&count!=4&&count!=BLOCK)||(tail&&count!=1))
+            throw runtime_error("invalid token block");
+        for(int i=0;i<count;i++)fill(s[i],ids,pos+i);
+        HIP(hipMemcpyAsync(step,s,size_t(count)*sizeof(Step),hipMemcpyHostToDevice,stream));
+        if(eager)forward(tail,count);
+        else HIP(hipGraphLaunch(graphs[count==BLOCK?3:count==4?2:int(tail)],stream));
         Pick pick{};
         if(tail)HIP(hipMemcpyAsync(&pick,picks,sizeof(pick),hipMemcpyDeviceToHost,stream));
         HIP(hipStreamSynchronize(stream));
         if(tail&&(!std::isfinite(pick.score)||pick.id<0||pick.id>=V))throw runtime_error("invalid logits");
         return pick;
     }
+    // Each entry represents a full causal state *before* an input token.
+    // Reuse is exact, including role markers and the system instruction.
+    struct Checkpoint {
+        vector<int> ids;
+        float *snapshot=nullptr;
+        uint64_t stamp=0;
+    };
+    Checkpoint slots[4];
+    uint64_t tick=0;
+    bool checkpoints=true;
+    int restore(const vector<int>& ids,int lower){
+        Checkpoint *found=nullptr;
+        if(checkpoints)for(auto &slot:slots){
+            const auto &key=slot.ids;
+            if(key.size()>size_t(lower)&&key.size()<ids.size()&&
+               std::equal(key.begin(),key.end(),ids.begin())){
+                found=&slot;
+                lower=int(key.size());
+            }
+        }
+        if(found){
+            found->stamp=++tick;
+            HIP(hipMemcpyAsync(state,found->snapshot,STATE*sizeof(float),hipMemcpyDeviceToDevice,stream));
+        }else HIP(hipMemcpyAsync(state,backup,STATE*sizeof(float),hipMemcpyDeviceToDevice,stream));
+        return lower;
+    }
+    void read_prompt(const vector<int>& ids,int pos,int end,int system){
+        // Bound memory use for interleaved instructions and short conversations.
+        while(checkpoints&&end-pos>=32){
+            int span=pos-system>=128?96:32;
+            if(end-pos<span)break;
+            prefill(ids,pos,pos+span);
+            pos+=span;
+            auto &slot=*std::min_element(slots,slots+4,[](auto &a,auto &b){return a.stamp<b.stamp;});
+            if(!slot.snapshot)slot.snapshot=mem.get<float>(STATE);
+            HIP(hipMemcpyAsync(slot.snapshot,state,STATE*sizeof(float),hipMemcpyDeviceToDevice,stream));
+            slot.ids.assign(ids.begin(),ids.begin()+pos);
+            slot.stamp=++tick;
+        }
+        prefill(ids,pos,end);
+    }
     void complete(const Tokenizer& tok,const vector<int>& sys,vector<int> ids,int limit,bool quiet){
         bool warm=cached==sys;
         const double start=now();
-        if(warm) {
-            HIP(hipMemcpyAsync(state,backup,STATE*4,hipMemcpyDeviceToDevice,stream));
-        }else{
+        int resume=int(sys.size());
+        if(warm)resume=restore(ids,resume);
+        else{
+            for(auto &slot:slots){slot.ids.clear();slot.stamp=0;}
             HIP(hipMemsetAsync(state,0,STATE*4,stream));
-            for(int i=0;i<int(sys.size());i++)evaluate(ids,i,false);
+            prefill(ids,0,int(sys.size()));
             HIP(hipMemcpyAsync(backup,state,STATE*4,hipMemcpyDeviceToDevice,stream));
             cached=sys;
         }
         int input=ids.size();
-        for(int pos=sys.size();pos<input-1;pos++)evaluate(ids,pos,false);
+        read_prompt(ids,resume,input-1,int(sys.size()));
         int n=0,eos=0;
         double first=0;
         for(int i=0;i<limit;i++){
@@ -286,7 +344,7 @@ struct Decoder {
             ids.push_back(pick.id);
         }
         double end=now(),dt=end-start;
-        size_t used=warm?sys.size():0;
+        size_t used=warm?size_t(resume):0;
         std::printf("M {\"lanes\":1,\"prefix\":%zu,\"warm\":%d,\"evaluated\":%zu,\"reused\":%zu,"
                     "\"tokens\":%d,\"gpu_samples\":%d,\"ttft_ms\":%.3f,\"wall_ms\":%.3f,"
                     "\"decode_tps\":%.3f,\"total_tps\":%.3f,\"streams\":[{\"n\":%d,\"eos\":%d,\"tps\":%.3f}]}\n",
@@ -350,12 +408,14 @@ static void chat(Decoder& d,const Tokenizer& tok,const string& line,int ctx,int 
     d.complete(tok,sys,ids,limit,false);
 }
 static int app(int argc,char** argv){
-    if(argc<2)throw runtime_error("usage: jarvis-hip MODEL.gguf [--tokens 96] [--ctx 512] [--int8] [--eager] [--chat]");
+    if(argc<2)throw runtime_error("usage: jarvis-hip MODEL.gguf [--tokens 96] [--ctx 512] [--int8] [--eager] [--chat] [--serial] [--no-checkpoints]");
     int ctx=512,limit=96;
-    bool quiet=false,variable=false,eager=false,fast=false,multi=false;
+    bool quiet=false,variable=false,eager=false,fast=false,multi=false,serial=false,reuse=true;
     for(int i=2;i<argc;i++){
         string a=argv[i];
         if(a=="--variable")variable=true;
+        else if(a=="--no-checkpoints")reuse=false;
+        else if(a=="--serial")serial=true;
         else if(a=="--chat")multi=true;
         else if(a=="--quiet")quiet=true;
         else if(a=="--int8")fast=true;
@@ -376,6 +436,8 @@ static int app(int argc,char** argv){
     GGUF file(argv[1]);
     Tokenizer tok(file);
     Decoder d(file,eager,fast);
+    d.tiled=!serial;
+    d.checkpoints=reuse;
     std::printf("R {\"lanes\":1,\"vocab\":%d,\"load_ms\":%.2f,\"weights\":%zu,\"backend\":\"hip-gfx1151\"}\n",
                 V,(now()-begin)*1000,d.model_bytes);
     std::fflush(stdout);

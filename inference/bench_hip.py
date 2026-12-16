@@ -96,6 +96,12 @@ if __name__ == '__main__':
     parser.add_argument('--int8', action='store_true')
     parser.add_argument('--eager', action='store_true')
     parser.add_argument('--lazy', action='store_true')
+    parser.add_argument('--serial', action='store_true')
+    parser.add_argument('--no-checkpoints', action='store_true')
     cfg = parser.parse_args()
     flags = ['--'+f for f in ('int8','eager','lazy') if getattr(cfg, f)]
+    if cfg.serial:
+        flags.append('--serial')
+    if cfg.no_checkpoints:
+        flags.append('--no-checkpoints')
     print(json.dumps(test(cfg.engine, cfg.model, flags, quality=cfg.quality), ensure_ascii=False))
