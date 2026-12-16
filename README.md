@@ -14,7 +14,7 @@ Scegli **Locale**, seleziona un modello in esecuzione sul PC e premi **Avvia ses
 - «Apri la Calcolatrice» permette di verificare il riconoscimento delle applicazioni.
 - «Quali pulsanti ci sono nella Calcolatrice?» richiede la lettura della finestra. Controlla la proposta prima di approvarla.
 
-**Interrompi attività** annulla il lavoro corrente e lascia la sessione aperta. **Stop** chiude anche microfono e schermo. **Esc** funziona quando la pagina di Jarvis ha il focus. Per uscire chiudi la scheda. Se la ricarichi avvia una nuova sessione da PowerShell.
+**Interrompi attività** annulla il lavoro corrente e lascia la sessione aperta. **Stop** chiude anche microfono e schermo. **Esc** funziona quando la pagina di Jarvis ha il focus. Per fermare tutto da un’altra app usa la scorciatoia indicata nel pannello. Jarvis prova a registrare Ctrl + Alt con F9, F10 o F11 per la sola durata della sessione. Se le combinazioni sono occupate, torna alla scheda di Jarvis e premi Stop. Per uscire chiudi la scheda. Se la ricarichi avvia una nuova sessione da PowerShell.
 
 ## Installazione
 

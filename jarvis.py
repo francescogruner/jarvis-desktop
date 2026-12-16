@@ -1,6 +1,8 @@
 """Jarvis Desktop. Una sessione, una scheda locale, nessun accesso in rete al PC."""
 from pathlib import Path
 import asyncio as A
+import ctypes
+from ctypes import wintypes
 import json
 import re
 import secrets
@@ -17,7 +19,34 @@ import diagnostica
 
 BASE=Path(__file__).resolve().parent
 FILES={'/':'index.html','/app.js':'app.js','/app.css':'app.css','/voce_portatile.js':'voce_portatile.js'}
-STOP=re.compile(r'(?i)^(?:jarvis[, ]+)?(?:stop|ferma(?:ti)?|basta|aspetta|annulla|lascia stare)(?: tutto)?[.?! ]*$')
+STOP=re.compile(
+    r'(?i)^(?:jarvis[, ]+)?(?:stop|ferma(?:ti)?|basta|aspetta|annulla|pausa|lascia stare|interrompi)'
+    r'(?: tutto| il lavoro| la richiesta| un momento| un attimo)?(?:,? per favore)?[.?! ]*$')
+
+async def arresto_globale(session,rev,user=None):
+    """Registra solo la scorciatoia di arresto per la durata della sessione."""
+    if user is None:
+        if os.name!='nt':return
+        user=ctypes.windll.user32
+    ident=0x5355
+    for key,label in ((0x78,'F9'),(0x79,'F10'),(0x7A,'F11')):
+        if user.RegisterHotKey(None,ident,0x4003,key):break
+    else:
+        await session.emit('hotkey','Scorciatoia globale occupata. Usa Esc in Jarvis.')
+        return
+    try:
+        if rev!=session.rev or not session.configured:return
+        await session.emit('hotkey','Ctrl + Alt + '+label+' da qualsiasi app. Esc in Jarvis.')
+        msg=wintypes.MSG()
+        while session.configured and rev==session.rev and not session.ws.closed:
+            if user.PeekMessageW(ctypes.byref(msg),None,0x312,0x312,1) and msg.wParam==ident:
+                session.pause()
+                await session.emit('emergency','Arresto da tastiera.')
+                if rev==session.rev:await session.stop()
+                return
+            await A.sleep(.05)
+    finally:
+        user.UnregisterHotKey(None,ident)
 
 class Session:
     def __init__(self,ws,only=0):
@@ -33,11 +62,13 @@ class Session:
         self.work=None
         self.configured=self.early_enabled=self.cloud_voice=self.local_voice=False
         self.rev=0
+        self.hotkey=None
 
     async def emit(self,k,msg,**args):
         if k=='errorePC' and msg.endswith('?'):self.history.asking=True
         if not self.ws.closed:
-            await self.ws.send_json(dict(k=k,msg=msg[:3000],**args))
+            try:await self.ws.send_json(dict(k=k,msg=msg[:3000],**args))
+            except ConnectionError:self.pause()
 
     def pause(self):
         self.agent.stop()
@@ -50,6 +81,10 @@ class Session:
         self.rev+=1
         self.pause()
         self.history.clear()
+        shortcut,self.hotkey=self.hotkey,None
+        if shortcut and shortcut is not A.current_task():
+            shortcut.cancel()
+            await A.gather(shortcut,return_exceptions=True)
         self.occhi.reset()
         self.configured=self.early_enabled=self.cloud_voice=self.local_voice=False
         if self.init and not self.init.done():
@@ -72,9 +107,10 @@ class Session:
         await provider.open()
         self.configured=True
         await self.emit('ready',provider.nome)
+        self.hotkey=A.create_task(arresto_globale(self,self.rev))
         if not cloud and d.get('voice') is True:
             self.local_voice=bool(await self.voice.open())
-            if self.local_voice:await self.emit('mic','Microfono disponibile.')
+            if self.local_voice and self.configured:await self.emit('mic','Microfono disponibile.')
 
     async def signal(self,sdp,rev):
         try:
@@ -190,6 +226,8 @@ async def serve(port=0):
                     if not isinstance(d,dict) or (len(msg.data)>2200 and d.get('k')!='sdp'):break
                     await appstate.event(d)
                 elif msg.type==WSMsgType.BINARY:await appstate.media(msg.data)
+        except ConnectionError:
+            pass
         finally:
             state['busy']=False
             if appstate:

@@ -162,6 +162,7 @@ $("start").onclick=()=>{
   $("screen").disabled=cloud()&&!$("images").checked
   $("signals").textContent=$("screen").disabled?"Immagini escluse da questa sessione":"Schermo spento"
   $("audio").textContent=$("voice").checked?"Avvio voce…":"Microfono spento"
+  $("keyboard").textContent="Esc ferma la sessione in Jarvis."
   status("Preparo il modello…")
   tx("start",{mode:cloud()?"openai":"locale",model:$("model").value,consent:$("consent").checked,images:$("images").checked,voice:$("voice").checked,early:$("early").checked})
 }
@@ -203,6 +204,8 @@ socket.onmessage=({data})=>{
     $("goal").focus();return
   }
   if(!active)return
+  if(k==="hotkey"){$("keyboard").textContent=msg;return}
+  if(k==="emergency"){shutdown(msg);return}
   if(k==="answer"){pc?.setRemoteDescription({type:"answer",sdp:d.sdp}).catch(()=>shutdown("Voce non disponibile."));return}
   if(k==="mic"){local(epoch).catch(()=>{$("audio").textContent="Microfono non disponibile."});return}
   if(k==="erroreVoce"){$("audio").textContent=msg;return}

@@ -3,13 +3,39 @@ from unittest.mock import patch,AsyncMock
 import asyncio as A
 import aiohttp
 from sessione_visiva import Occhi,Piano,Anticipo,Contesto
-from jarvis import serve
+from jarvis import serve, Session, arresto_globale, STOP
 from types import SimpleNamespace
 import json
 
 JPEG=b'\xff\xd8'+b'0'*28+b'\xff\xd9'
 
 class Flusso(IsolatedAsyncioTestCase):
+    def test_interruzioni(self):
+        for phrase in ('Fermati.', 'Aspetta un momento', 'Jarvis, stop', 'Annulla il lavoro', 'Basta, per favore'):
+            self.assertTrue(STOP.fullmatch(phrase))
+        self.assertFalse(STOP.fullmatch('Cerca fermati'))
+
+    async def test_tasto_globale(self):
+        calls=[]
+        class Simulato:
+            def RegisterHotKey(self,_,ident,mode,key):
+                calls.append(key)
+                self.code=ident
+                return key==0x79
+            def PeekMessageW(self,msg,*args):
+                msg._obj.wParam=self.code
+                return True
+            def UnregisterHotKey(self,_,ident):
+                calls.append(ident)
+        session=Session(SimpleNamespace(closed=False,send_json=AsyncMock()))
+        session.configured=True
+        session.occhi.reset(True)
+        await A.wait_for(arresto_globale(session,session.rev,Simulato()),2)
+        self.assertFalse(session.configured or session.occhi.active)
+        self.assertEqual(calls, [0x78,0x79,0x5355])
+        self.assertEqual([x.args[0]['k'] for x in session.ws.send_json.await_args_list],
+                         ['hotkey','emergency'])
+
     async def test_video_expiry(self):
         now=[0.0]
         o=Occhi(lambda:now[0])
@@ -91,6 +117,8 @@ class Flusso(IsolatedAsyncioTestCase):
                     self.assertEqual((await ws.receive_json())['k'],'hello')
                     await ws.send_json(dict(k='start',mode='openai',consent=False))
                     self.assertEqual((await ws.receive_json())['k'],'fatal')
+                    # Il collaudo di rete non riserva una scorciatoia sulla macchina dei test.
+                    self.enterContext(patch('jarvis.arresto_globale',new_callable=AsyncMock))
                     await ws.send_json(dict(k='start',mode='locale',voice=False))
                     self.assertEqual((await ws.receive_json())['k'],'ready')
                     await ws.send_json(dict(k='stop'))
