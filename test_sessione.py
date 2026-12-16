@@ -1,0 +1,101 @@
+from unittest import IsolatedAsyncioTestCase
+from unittest.mock import patch,AsyncMock
+import asyncio as A
+import aiohttp
+from sessione_visiva import Occhi,Piano,Anticipo,Contesto
+from jarvis import serve
+from types import SimpleNamespace
+import json
+
+JPEG=b'\xff\xd8'+b'0'*28+b'\xff\xd9'
+
+class Flusso(IsolatedAsyncioTestCase):
+    async def test_video_expiry(self):
+        now=[0.0]
+        o=Occhi(lambda:now[0])
+        self.assertFalse(o.add(JPEG))
+        o.reset(True)
+        m=SimpleNamespace(visual=AsyncMock(return_value='{}'),sequenza=AsyncMock(return_value='{}'))
+        for _ in range(10):o.add(JPEG)
+        self.assertEqual(len(o.frames),3)
+        await o.decide(m,'dati',100)
+        self.assertEqual(len(m.sequenza.await_args.args[-1]),2)
+        now[0]+=3
+        self.assertIsNone(await o.decide(m,'altro',100))
+        o.reset()
+        self.assertFalse(o.frames)
+        self.assertFalse(o.add(JPEG))
+
+    async def test_opt_in_and_release(self):
+        o=Occhi();o.reset(True);o.add(JPEG)
+        local=SimpleNamespace(visual=AsyncMock(return_value='locale'))
+        alt=SimpleNamespace(visual=AsyncMock(return_value='esterno'),cloud=True,close=AsyncMock())
+        p=Piano(local,o)
+        await p.switch(alt,False)
+        self.assertIsNone(await p.visual('schermo',24))
+        local.visual.assert_not_awaited();alt.visual.assert_not_awaited()
+        await p.switch(alt,True)
+        self.assertEqual(await p.visual('schermo',24),'esterno')
+        await p.switch()
+        alt.close.assert_awaited_once()
+        self.assertEqual(await p.visual('schermo',24),'locale')
+
+    async def test_revoca_durante_analisi(self):
+        o=Occhi();o.reset(True);o.add(JPEG)
+        async def late(*args):
+            o.reset();return 'stale'
+        with self.assertRaises(A.CancelledError):
+            await o.decide(SimpleNamespace(visual=late),'schermo',100)
+
+    async def test_due_parziali(self):
+        ev=AsyncMock()
+        async def helper(op,only,**kwargs):
+            if op=='list':return {'windows':[dict(title='Prova',app='Campione',key='unico',focus=False)]}
+            self.assertEqual((op,kwargs),('focus',{'win':'unico'}))
+            self.assertEqual(only,10)
+            return {'ok':True}
+        with patch('sessione_visiva.helper',helper):
+            z=Anticipo(ev,10)
+            z.part('Apri campione')
+            self.assertIsNone(z.task)
+            z.part('Apri campione e controlla')
+            await z.task
+            ev.assert_awaited_once()
+            z.reset()
+            z.part('Apri campione');z.part('Apri campione anzi no')
+            self.assertIsNone(z.task)
+
+    def test_contesto(self):
+        c=Contesto()
+        self.assertEqual(c.goal('Test A'),'Test A')
+        self.assertIn('Test A',c.goal('Anzi, prosegui'))
+        c.clear()
+        self.assertEqual(c.goal('Nuovo'),'Nuovo')
+        c.asking=True
+        self.assertIn('Nuovo',c.goal('Risposta'))
+        self.assertEqual(c.goal('Esterno'),'Esterno')
+
+    async def test_loopback(self):
+        url,runner,closed=await serve()
+        origin,token=url.split('/#')
+        try:
+            async with aiohttp.ClientSession() as c:
+                async with c.get(origin+'/') as r:
+                    self.assertNotIn(token,await r.text())
+                    self.assertEqual(r.headers.get('Cache-Control'),'no-store')
+                async with c.get(origin+'/jarvis.py') as r:self.assertEqual(r.status,404)
+                with self.assertRaises(aiohttp.WSServerHandshakeError):
+                    await c.ws_connect(origin+'/session',origin='https://invalid.example')
+                async with c.ws_connect(origin+'/session',origin=origin) as ws:
+                    await ws.send_str(token)
+                    self.assertEqual((await ws.receive_json())['k'],'hello')
+                    await ws.send_json(dict(k='start',mode='openai',consent=False))
+                    self.assertEqual((await ws.receive_json())['k'],'fatal')
+                    await ws.send_json(dict(k='start',mode='locale',voice=False))
+                    self.assertEqual((await ws.receive_json())['k'],'ready')
+                    await ws.send_json(dict(k='stop'))
+                    self.assertEqual((await ws.receive_json())['k'],'stopped')
+                await A.wait_for(closed.wait(),3)
+                with self.assertRaises(aiohttp.WSServerHandshakeError):
+                    await c.ws_connect(origin+'/session',origin=origin)
+        finally:await runner.cleanup()

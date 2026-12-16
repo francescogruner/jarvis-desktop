@@ -1,0 +1,230 @@
+"use strict";
+const $=id=>document.getElementById(id)
+const credential=location.hash.slice(1)
+history.replaceState(null,"","/")
+const socket=new WebSocket("ws://"+location.host+"/session")
+let epoch=0,active=false,approval=null,voice=null,prevSpeaking=false
+let pc=null,audio=null,channel=null,mic=null,turn="",timer=0,delegation=null,expires=0
+let video=null,shareEpoch=0,interval=0,pending=false,prior=null,count=0
+const cloud=()=>document.querySelector("input[name=backend]:checked").value==="openai"
+const tx=(k,fields={})=>{if(socket.readyState===1)socket.send(JSON.stringify({k,...fields}))}
+const status=(text,heading="Stato")=>{$("heading").textContent=heading;$("status").textContent=text}
+function hideApproval(){
+  approval=null;$("decision").hidden=true;$("action").textContent=""
+}
+function promptMode(){
+  $("consents").hidden=!cloud();$("modelRow").hidden=cloud()
+  $("engine").textContent=cloud()?"API OpenAI a pagamento. Servono la chiave nel processo locale e l’accesso ai modelli scelti. La voce usa GPT-Live per un massimo di 5 minuti per sessione.":"Usa un modello sul PC tramite Ollama o LM Studio. Per parlare serve anche Vosk."
+  $("voiceLabel").textContent=cloud()?"Invia il microfono a GPT-Live e attiva la voce a pagamento":"Usa la voce italiana offline"
+  $("early").disabled=!$("voice").checked
+  if(!$("voice").checked)$("early").checked=false
+}
+$("choices").onchange=()=>{
+  for(const id of ["voice","early","images","consent"])$(id).checked=false
+  promptMode()
+}
+$("voice").onchange=promptMode
+function endScreen(){
+  shareEpoch++;clearInterval(interval)
+  if(video?.srcObject)video.srcObject.getTracks().forEach(t=>t.stop())
+  if(video)video.srcObject=null
+  video=prior=null;pending=false;count=0
+  $("screen").textContent="Condividi schermo";$("signals").textContent="Schermo spento"
+  tx("video",{on:false})
+}
+function frame(){
+  if(!active||!video?.videoWidth||video.readyState<2||pending||socket.bufferedAmount>300000)return
+  const serial=shareEpoch
+  const c=document.createElement("canvas")
+  const scale=Math.min(1,1440/video.videoWidth,960/video.videoHeight)
+  c.width=video.videoWidth*scale;c.height=video.videoHeight*scale
+  const ctx=c.getContext("2d",{alpha:false});ctx.drawImage(video,0,0,c.width,c.height)
+  const hash=document.createElement("canvas");hash.width=120;hash.height=70
+  const hc=hash.getContext("2d");hc.drawImage(c,0,0,120,70)
+  const now=hc.getImageData(0,0,120,70).data
+  let diff=0
+  if(prior)for(let i=0;i<now.length;i+=4)if(Math.abs(prior[i]-now[i])+Math.abs(prior[i+1]-now[i+1])+Math.abs(prior[i+2]-now[i+2])>56)diff++
+  const changed=!prior||diff>8
+  if(changed)prior=now
+  pending=true
+  c.toBlob(blob=>{
+    if(serial!==shareEpoch)return
+    pending=false
+    if(!blob||blob.size>=840000){prior=null;return}
+    if(active&&socket.readyState===1)socket.send(new Blob([new Uint8Array([changed?3:4]),blob]))
+  },"image/jpeg",.76)
+}
+$("screen").onclick=async()=>{
+  if(video){endScreen();hideApproval();return}
+  if(!active||(cloud()&&!$("images").checked))return
+  const serial=++shareEpoch
+  let stream
+  try{
+    stream=await navigator.mediaDevices.getDisplayMedia({video:{displaySurface:"monitor",frameRate:{ideal:8,max:15}},audio:false})
+    if(serial!==shareEpoch||!active){stream.getTracks().forEach(t=>t.stop());return}
+    video=document.createElement("video");video.muted=true;video.srcObject=stream
+    const track=stream.getVideoTracks()[0]
+    track.onended=()=>{if(serial===shareEpoch){endScreen();hideApproval()}}
+    await video.play()
+    if(serial!==shareEpoch||!active)return
+    $("screen").textContent="Interrompi schermo"
+    $("signals").textContent="Schermo attivo"
+    tx("video",{on:true});interval=setInterval(frame,250);frame()
+  }catch{
+    stream?.getTracks().forEach(t=>t.stop())
+    if(serial===shareEpoch){endScreen();status("Schermo non condiviso.")}
+  }
+}
+function silence(){
+  clearTimeout(timer);turn="";voice?.quiet();hideApproval()
+}
+function cut(){
+  silence();tx("interrupt");$("partial").textContent=""
+}
+function shutdown(msg="Sessione chiusa."){
+  active=false;epoch++;clearTimeout(expires)
+  silence();endScreen();voice?.stop();voice=null;prevSpeaking=false
+  if(channel?.readyState==="open")channel.send(JSON.stringify({type:"session.close"}))
+  channel?.close();pc?.close();audio?.pause()
+  if(audio)audio.srcObject=null
+  mic?.getTracks().forEach(t=>t.stop())
+  mic=pc=audio=channel=delegation=null
+  tx("stop");$("steps").replaceChildren()
+  $("work").hidden=true;$("setup").hidden=false;$("start").disabled=socket.readyState!==1
+  $("turn").hidden=true
+  for(const id of ["partial","request","audio"])$(id).textContent=""
+  $("goal").value="";$("badge").textContent="Spento"
+  for(const id of ["voice","early","consent","images"])$(id).checked=false
+  promptMode();status(msg)
+}
+function report(text,final=true){
+  if(delegation&&channel?.readyState==="open"){
+    channel.send(JSON.stringify({type:"session.commentary.append",event_id:crypto.randomUUID(),delegation_id:delegation,content:text}))
+    if(final)delegation=null
+  }
+}
+function phrase(){
+  const s=turn.trim();turn="";clearTimeout(timer)
+  if(!s||!active)return
+  if(s.length>430){cut();status("Richiesta troppo lunga. Ripeti in modo più breve.");return}
+  tx("goal",{text:s})
+}
+async function live(id){
+  const stream=await navigator.mediaDevices.getUserMedia({video:false,audio:{echoCancellation:true,noiseSuppression:true,autoGainControl:true}})
+  if(!active||id!==epoch){stream.getTracks().forEach(t=>t.stop());return}
+  mic=stream;const track=stream.getAudioTracks()[0]
+  const link=pc=new RTCPeerConnection()
+  function fail(){if(epoch===id)shutdown("La voce OpenAI si è interrotta. Sessione chiusa.")}
+  track.onended=fail
+  link.onconnectionstatechange=()=>{if(["failed","closed","disconnected"].includes(link.connectionState))fail()}
+  audio=new Audio();link.addTrack(track,stream)
+  link.ontrack=({track})=>{if(id===epoch){audio.srcObject=new MediaStream([track]);audio.play().catch(fail)}}
+  const dc=channel=link.createDataChannel("oai-events")
+  dc.onclose=fail
+  dc.onmessage=({data})=>{
+    if(epoch!==id)return
+    let d
+    try{d=JSON.parse(data)}catch{return}
+    if(d.type==="session.started"){
+      $("audio").textContent="Microfono e voce OpenAI attivi"
+    }else if(d.type==="session.input_transcript.delta"&&typeof d.delta==="string"){
+      if(!turn)cut()
+      turn+=d.delta
+      $("partial").textContent=turn.slice(-430)
+      tx("part",{text:turn.slice(0,430)})
+      clearTimeout(timer);timer=setTimeout(phrase,920)
+    }else if(d.type==="session.delegation.created"&&d.delegation?.target==="client"){
+      if(typeof d.delegation.id!=="string"||!d.delegation.id)return
+      delegation=d.delegation.id
+      dc.send(JSON.stringify({type:"session.thinking.append",event_id:crypto.randomUUID(),delegation_id:delegation,content:""}))
+    }else if(["error","session.error","session.closed"].includes(d.type))fail()
+  }
+  expires=setTimeout(()=>{if(epoch===id)shutdown("Raggiunto il limite di cinque minuti di voce.")},300000)
+  await link.setLocalDescription(await link.createOffer())
+  if(link.iceGatheringState!=="complete")await new Promise(resolve=>{
+    const timeout=setTimeout(resolve,5000)
+    link.onicegatheringstatechange=()=>{if(link.iceGatheringState==="complete"){clearTimeout(timeout);resolve()}}
+  })
+  if(active&&epoch===id)tx("sdp",{sdp:link.localDescription.sdp})
+}
+async function local(id){
+  const instance=voice=new VoceJarvis(buf=>{
+    if(epoch!==id||socket.readyState!==1||socket.bufferedAmount>650000)return
+    if(prevSpeaking!==instance.speaking){prevSpeaking=instance.speaking;tx("tts",{on:prevSpeaking})}
+    socket.send(new Blob([new Uint8Array([1]),buf]))
+  },msg=>{if(epoch===id)$("audio").textContent=msg},()=>{if(id===epoch)cut()})
+  await instance.start()
+  if(epoch!==id)instance.stop()
+}
+$("start").onclick=()=>{
+  if(cloud()&&!$("consent").checked){status("Conferma i costi e i dati inviati oppure seleziona Locale.");return}
+  $("start").disabled=true;$("setup").hidden=true;$("work").hidden=false
+  $("screen").disabled=cloud()&&!$("images").checked
+  $("signals").textContent=$("screen").disabled?"Immagini escluse da questa sessione":"Schermo spento"
+  $("audio").textContent=$("voice").checked?"Avvio voce…":"Microfono spento"
+  status("Preparo il modello…")
+  tx("start",{mode:cloud()?"openai":"locale",model:$("model").value,consent:$("consent").checked,images:$("images").checked,voice:$("voice").checked,early:$("early").checked})
+}
+$("stop").onclick=()=>shutdown()
+$("cut").onclick=$("cancel").onclick=cut
+$("approve").onclick=()=>{if(approval)tx("approve",{token:approval});hideApproval()}
+$("ask").onsubmit=e=>{
+  e.preventDefault()
+  const t=$("goal").value.trim()
+  if(!active||!t)return
+  silence();tx("goal",{text:t});$("goal").value=""
+}
+window.addEventListener("keydown",e=>{if(e.key==="Escape"){e.preventDefault();shutdown()}})
+window.addEventListener("pagehide",()=>{shutdown();socket.close()})
+socket.onopen=()=>socket.send(credential)
+socket.onclose=()=>shutdown("Connessione chiusa. Riavvia Jarvis per una nuova sessione.")
+socket.onmessage=({data})=>{
+  const d=JSON.parse(data),k=d.k,msg=d.msg||""
+  if(k==="hello"){tx("models");status("Controllo il server locale…");return}
+  if(k==="models"){
+    const box=$("model")
+    box.replaceChildren()
+    const names=d.names.slice()
+    if(d.default&&!names.includes(d.default))names.unshift(d.default)
+    if(!names.length)box.append(new Option("qwen3-vl:4b (predefinito)",""))
+    names.forEach(id=>box.append(new Option(id,id)))
+    if(d.default)box.value=d.default
+    $("start").disabled=false
+    status(d.names.length?"Scegli un modello con visione se vuoi condividere lo schermo.":"Server locale non rilevato. Puoi avviarlo prima della prima richiesta o usare OpenAI.")
+    return
+  }
+  if(k==="fatal"){shutdown(msg);return}
+  if(k==="ready"){
+    if($("work").hidden)return
+    active=true
+    $("badge").textContent=(cloud()?"OpenAI · ":"Locale · ")+msg
+    status("Scrivi un obiettivo. Prima di ogni gesto vedrai una proposta.")
+    if(cloud()&&$("voice").checked)live(epoch).catch(()=>shutdown("Avvio voce non riuscito."))
+    $("goal").focus();return
+  }
+  if(!active)return
+  if(k==="answer"){pc?.setRemoteDescription({type:"answer",sdp:d.sdp}).catch(()=>shutdown("Voce non disponibile."));return}
+  if(k==="mic"){local(epoch).catch(()=>{$("audio").textContent="Microfono non disponibile."});return}
+  if(k==="erroreVoce"){$("audio").textContent=msg;return}
+  if(k==="frame"){if(video)$("signals").textContent="Schermo attivo · "+msg+" fotogrammi sul PC";return}
+  if(k==="parziale"){$("partial").textContent=msg;return}
+  if(k==="goal"){
+    hideApproval();$("turn").hidden=false;$("request").textContent=msg;$("partial").textContent=""
+    status("Verifico la richiesta…");return
+  }
+  if(k==="reset"){hideApproval();$("partial").textContent="";status(msg);return}
+  if(k==="propostaPC"){
+    approval=d.token;$("action").textContent=msg;$("decision").hidden=false
+    $("cancel").focus();status("In attesa della tua scelta.")
+    report("C’è una proposta da verificare sul PC. Attendo la conferma.",false)
+    return
+  }
+  if(["passoPC","errorePC","finePC","anticipo"].includes(k)){
+    hideApproval();status(msg,k==="finePC"?"Risultato":k==="errorePC"?(msg.endsWith('?')?'Ho una domanda':'Attività interrotta'):"Attività")
+    const row=document.createElement("li");row.textContent=msg;$("steps").prepend(row)
+    if($("steps").children.length>24)$("steps").lastElementChild.remove()
+    if(k==="finePC"){voice?.speak(msg);report("Il risultato è disponibile sul PC.")}
+    if(k==="errorePC"&&msg.endsWith("?"))voice?.speak(msg)
+    if(k==="errorePC")report("Controlla il messaggio sul PC. Il lavoro è interrotto.")
+  }
+}

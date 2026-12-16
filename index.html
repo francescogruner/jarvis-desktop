@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="it">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Jarvis Desktop</title><link rel="stylesheet" href="/app.css">
+</head>
+<body>
+<main>
+<header>
+ <svg class="wave" viewBox="0 0 42 38" stroke="currentColor" stroke-width="3" stroke-linecap="round" fill="none" aria-hidden="true"><path d="M3 16v6m6-12v18M15 5v28M21 1v36M27 8v22M33 13v12m6-9v6"/></svg>
+ <h1>Jarvis <span>Desktop</span></h1>
+ <span id="badge">In attesa</span>
+</header>
+<section id="setup">
+ <h2>Come vuoi lavorare?</h2>
+ <fieldset id="choices"><legend>Motore</legend>
+  <label><input type="radio" name="backend" value="locale" checked> Locale</label>
+  <label><input type="radio" name="backend" value="openai"> OpenAI</label>
+ </fieldset>
+ <p id="engine">Usa un modello sul PC tramite Ollama o LM Studio. Per parlare serve anche Vosk.</p>
+ <label id="modelRow" for="model">Modello locale
+   <select id="model"><option value="">Predefinito del server</option></select>
+ </label>
+ <div id="consents" hidden>
+  <label><input type="checkbox" id="consent"> Autorizzo le chiamate API a pagamento, incluse richieste, nomi delle app e contenuto delle finestre approvate.</label>
+  <label><input type="checkbox" id="images"> Posso inviare anche fotogrammi dello schermo condiviso durante il lavoro.</label>
+ </div>
+ <label><input type="checkbox" id="voice"> <span id="voiceLabel">Usa la voce italiana offline</span></label>
+ <label><input type="checkbox" id="early" disabled> Porta davanti la finestra mentre parlo</label>
+ <p class="note">L’anticipo si applica a una finestra già aperta riconosciuta due volte. Un cambio di finestra può precedere una correzione.</p>
+ <button id="start" disabled>Avvia sessione <span aria-hidden="true">→</span></button>
+</section>
+<section id="work" hidden>
+ <div class="tools"><button id="screen">Condividi schermo</button><button id="stop" class="danger">Stop</button></div>
+ <p id="signals"></p>
+ <p id="audio"></p>
+ <div id="turn" hidden><span>Richiesta</span><p id="request"></p></div>
+ <p id="partial"></p>
+ <div id="decision" hidden>
+  <h2>Confermi questo passaggio?</h2>
+  <p id="action"></p>
+  <div class="tools"><button id="cancel">Annulla</button><button class="gold" id="approve">Approva una volta</button></div>
+ </div>
+ <form id="ask">
+   <label for="goal">Chiedi a Jarvis</label>
+   <div class="composer"><input id="goal" type="text" maxlength="430" autocomplete="off" placeholder="Cosa vuoi fare sul PC?" required>
+   <button id="send" class="gold" aria-label="Invia">↑</button></div>
+ </form>
+ <div class="tools"><button id="cut">Interrompi attività</button><span>Esc ferma la sessione</span></div>
+</section>
+<section class="status">
+ <h2 id="heading">Stato</h2>
+ <p role="status" id="status">Collegamento alla sessione locale…</p>
+</section>
+<details><summary>Attività di questa sessione</summary><ol id="steps"></ol></details>
+<footer>La condivisione dello schermo è facoltativa. Chiudi la scheda per uscire.</footer>
+</main>
+<script src="/voce_portatile.js"></script><script src="/app.js"></script>
+</body></html>
