@@ -35,9 +35,6 @@ class Occhi:
     def fresco(self):
         return bool(self.active and self.frames and 0<=self.now()-self.frames[-1][0]<=2.5)
 
-    def fresco(self):
-        return bool(self.active and self.frames and 0<=self.now()-self.frames[-1][0]<=2.5)
-
     async def decide(self,m,prompt,limit):
         if not self.active or not self.frames or not hasattr(m,'visual'):
             return None
