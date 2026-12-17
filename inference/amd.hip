@@ -2,6 +2,7 @@
 #include "gguf.hpp"
 #include "tokenizer.hpp"
 #include "amd_ops.hpp"
+#include "amd_draft4.hpp"
 #include <chrono>
 #include <sstream>
 #include <cstdio>
@@ -41,6 +42,7 @@ struct Decoder {
     int batch=1;
     bool tiled=true;
     bool eager,fast,spec,trace=false,bf16=false,q8=false;
+    bool head4=false,block4=false,fuse=false;
     int width;
     float *rollback=nullptr,*hidden=nullptr,*draft_kv=nullptr;
     Byte* staging;
@@ -58,7 +60,7 @@ struct Decoder {
     vector<int> cached;
     size_t model_bytes=0;
 
-    Decoder(const GGUF& f,bool eager_mode,bool fast_mode,int nproposals,const vector<int>& vocab):file(f),table(f.at("per_layer_token_embd.weight")),
+    Decoder(const GGUF& f,bool eager_mode,bool fast_mode,int nproposals,const vector<int>& vocab,const string& draft4,bool fusion):file(f),table(f.at("per_layer_token_embd.weight")),
         factors(f.ints("qwen4exp.ple.layer_multipliers")),offsets(f.ints("qwen4exp.ple.head_offsets")),
         sizes(f.ints("qwen4exp.ple.head_vocab_sizes")),eager(eager_mode),fast(fast_mode),spec(nproposals!=0),width(nproposals+1){
         hipDeviceProp_t prop{};
@@ -68,6 +70,10 @@ struct Decoder {
         if(f.ints("qwen4exp.attention.indexer.top_k").at(0)<MAXCTX)throw runtime_error("unsupported attention window");
         bf16=f.at("output.weight").type==BF16;
         q8=table.type==Q8;
+        fuse=fusion&&fast&&q8;
+        head4=draft4=="head"||draft4=="all";
+        block4=draft4=="block"||draft4=="all";
+        if((head4||block4)&&(!q8||!fast||!spec))throw runtime_error("Q4 proposals need a Q8 target, --int8 and --draft");
         if(bf16&&(fast||spec))throw runtime_error("BF16 requires unmodified activations and no draft");
         if(f.str("general.architecture")!="qwen4exp" || table.type!=(bf16?BF16:q8?Q8:IQNL) ||
            table.shape.size()!=2 || table.shape[0]!=128 || factors.size()!=3 ||
@@ -108,10 +114,13 @@ struct Decoder {
         if(!vocab.empty()){
             shortlist=int(vocab.size());
             remap=mem.get<int>(shortlist);
-            head=mem.get<Byte>(size_t(shortlist)*bytes<Q8>(H));
             HIP(hipMemcpyAsync(remap,vocab.data(),shortlist*sizeof(int),hipMemcpyHostToDevice,stream));
+        }
+        if(remap||head4){
             const Byte* full=weight("output.weight",Q8,{H,V},true);
-            headRows<<<shortlist,H/16,0,stream>>>(full,head,remap,shortlist);
+            head=mem.get<Byte>(size_t(shortlist)*(head4?H/32*18:bytes<Q8>(H)));
+            if(head4)headProposal4<<<shortlist,H/32,0,stream>>>(full,head,remap,shortlist);
+            else headRows<<<shortlist,H/16,0,stream>>>(full,head,remap,shortlist);
         }
         if(spec)propose(1,false,true);
         HIP(hipStreamSynchronize(stream));
@@ -135,17 +144,22 @@ struct Decoder {
         if(found!=gpu.end())return found->second;
         auto& t=file.at(key);
         if(t.type!=unsigned(type)||t.shape!=shape)throw runtime_error("wrong shape or format: "+key);
-        model_bytes+=t.bytes;
+        // Only block 40 owns Q4 weights. Embeddings and the original
+        // full-vocabulary target projection are never converted in place.
+        bool compress=block4&&prefix=="blk.40."&&type==Q8;
+        size_t allocation=compress?t.bytes/34*18:t.bytes;
+        model_bytes+=allocation;
         if(model_bytes>(uint64_t(bf16?66:q8?36:24)<<30))throw runtime_error("weight budget");
-        auto p=mem.get<Byte>(t.bytes);
+        auto p=mem.get<Byte>(allocation);
         // Upload in small chunks so that the mmap can be reclaimed under pressure.
-        if(reorder){
+        if(reorder||compress){
             size_t groups=t.bytes/34;
             // Each upload covers a multiple of 32-value blocks.
             for(size_t base=0;base<groups;base+=1u<<19){
                 int num=int(std::min<size_t>(1u<<19,groups-base));
                 HIP(hipMemcpyAsync(staging,t.data+34*base,34*num,hipMemcpyHostToDevice,stream));
-                repack8<<<(num*16+255)/256,256,0,stream>>>(
+                if(compress)repackProposal4<<<(num+127)/128,128,0,stream>>>(staging,p,int(base),num,int(groups));
+                else repack8<<<(num*16+255)/256,256,0,stream>>>(
                   reinterpret_cast<const uint16_t*>(staging),reinterpret_cast<uint16_t*>(p)+base,num,
                   groups-base+base*16);
                 HIP(hipStreamSynchronize(stream));
@@ -176,7 +190,7 @@ struct Decoder {
         else if(batch==5)fn(std::integral_constant<int,5>{});
         else fn(std::integral_constant<int,4>{});
     }
-    template<int T=Q8> void mv(const string& name,const float *src,float *dst,unsigned n,unsigned rows,bool vector=false){
+    template<int T=Q8> void mv(const string& name,const float *src,float *dst,unsigned n,unsigned rows,bool vector=false,bool ready=false){
         if(bf16&&T==Q8){
             auto b=weight(name,BF16,vector?Dim{n}:Dim{n,rows});
             gemv<BF16><<<dim3((rows+3)/4,1,batch),128,0,stream>>>(b,src,dst,n,rows);
@@ -184,7 +198,7 @@ struct Decoder {
         }
         auto w=weight(name,T,vector?Dim{n}:Dim{n,rows},T==Q8);
         if constexpr(T==Q8){
-            if(fast&&n>=512)quant8<<<dim3(n/512,1,batch),128,0,stream>>>(quant,src);
+            if(fast&&n>=512&&!ready)quant8<<<dim3(n/512,1,batch),128,0,stream>>>(quant,src);
             if(n==256&&batch>1)tile([&](auto group){
                 constexpr int W=decltype(group)::value;
                 fourUp<W><<<dim3(rows/4,1,batch/W),128,0,stream>>>(w,src,dst,rows);
@@ -212,11 +226,14 @@ struct Decoder {
         else mat8<D,false><<<dim3((rows+3)/4,1,batch),128,0,stream>>>(w,src,quant,dst,rows);
     }
     void mix4(const string& key,bool last=false){
-        norm4<<<dim3(4,1,batch),256,0,stream>>>(xn,h,f32(key+"norm.weight",{N}));
-        mv(key+(last?"down.weight":"down_inject.weight"),xn,lo,N,last?256:260);
+        auto norm=f32(key+"norm.weight",{N});
+        if(fuse)norm4<true><<<dim3(4,1,batch),256,0,stream>>>(xn,h,norm,quant);
+        else norm4<><<<dim3(4,1,batch),256,0,stream>>>(xn,h,norm);
+        mv(key+(last?"down.weight":"down_inject.weight"),xn,lo,N,last?256:260,false,fuse);
         if(!fast)hcLow<<<dim3(1,1,batch),288,0,stream>>>(lo);
         mv(key+"up.weight",lo,gate,256,N);
-        mix<<<dim3(8,1,batch),256,0,stream>>>(x,xn,gate);
+        if(fuse)mix<true><<<dim3(8,1,batch),256,0,stream>>>(x,xn,gate,quant);
+        else mix<><<<dim3(8,1,batch),256,0,stream>>>(x,xn,gate);
     }
     template<int T,bool DOWN,int SHARED> void expert(){
         constexpr unsigned n=DOWN?512:H,m=DOWN?H:512;
@@ -225,9 +242,16 @@ struct Decoder {
         const Byte *sw=weight(stem+"_shexp.weight",SHARED,{n,m});
         const Byte *u=DOWN?nullptr:weight("ffn_up_exps.weight",T,{n,m,256},T==Q8&&fast);
         const Byte *su=DOWN?nullptr:weight("ffn_up_shexp.weight",SHARED,{n,m});
+        if(block4&&prefix=="blk.40."){
+            if(T!=Q8||SHARED!=Q8||batch!=1)throw runtime_error("invalid Q4 proposal projection");
+            if constexpr(DOWN)quantRoutes<<<9,128,0,stream>>>(quant,buf);
+            else quant8<<<4,128,0,stream>>>(quant,x);
+            expertsProposal4<DOWN><<<dim3(m/4,9),128,0,stream>>>(w,u,sw,su,quant,rt,DOWN?proj:buf);
+            return;
+        }
         if(fast){
             if constexpr(DOWN)quantRoutes<<<dim3(8,1,batch),128,0,stream>>>(quant,buf);
-            else quant8<<<dim3(4,1,batch),128,0,stream>>>(quant,x);
+            else if(!fuse||prefix=="blk.40.")quant8<<<dim3(4,1,batch),128,0,stream>>>(quant,x);
         }
         if constexpr(T==Q8){
             if(q8&&fast&&batch>=2&&batch<=5&&file.at(prefix+"ffn_gate_exps.weight").type==Q8){
@@ -284,29 +308,31 @@ struct Decoder {
                     mv<BF16>("ple_key.weight",y,gate,H,N);
                     mv<BF16>("ple_value.weight",y,x,H,H);
                 }
-                norm4<<<dim3(4,1,batch),256,0,stream>>>(gate,gate,f32("ple_norm_key.weight",{N}));
-                norm4<<<dim3(4,1,batch),256,0,stream>>>(xn,h,f32("ple_norm_query.weight",{N}));
+                norm4<><<<dim3(4,1,batch),256,0,stream>>>(gate,gate,f32("ple_norm_key.weight",{N}));
+                norm4<><<<dim3(4,1,batch),256,0,stream>>>(xn,h,f32("ple_norm_query.weight",{N}));
                 pleValue<<<dim3(4,1,batch),256,0,stream>>>(buf,gate,xn,x);
-                norm4<<<dim3(4,1,batch),256,0,stream>>>(xn,buf,f32("ple_norm_conv.weight",{N}));
+                norm4<><<<dim3(4,1,batch),256,0,stream>>>(xn,buf,f32("ple_norm_conv.weight",{N}));
                 auto conv=reinterpret_cast<const uint16_t*>(weight("ple_conv1d.weight",bf16?BF16:F16,{4,N}));
                 if(bf16)pleConv<BF16><<<32,256,0,stream>>>(h,buf,xn,hist,conv,step,batch,save);
                 else pleConv<F16><<<32,256,0,stream>>>(h,buf,xn,hist,conv,step,batch,save);
             }
             mix4("hc_attn_");
             if(layer%4!=3){
-                mv("attn_qkv_gate.weight",x,qkv,H,3*A);
-                mv("ssm_beta_alpha.weight",x,g,H,64);
+                mv("attn_qkv_gate.weight",x,qkv,H,3*A,false,fuse);
+                mv("ssm_beta_alpha.weight",x,g,H,64,false,fuse);
                 auto record=save?save+9*N+(layer-layer/4)*LAYER_SAVE:nullptr;
                 temporal<<<64,128,0,stream>>>(qkv,ssm,f32("ssm_conv1d.weight",{4,N}),g,
                     f32("ssm_a",{32}),f32("ssm_dt.bias",{32}),g+64,batch,record);
                 delta<<<A/4,128,0,stream>>>(ssm+3*N,qkv,g+64,att,batch,record?record+3*N:nullptr);
-                headGate<<<dim3(32,1,batch),128,0,stream>>>(att,qkv+N,f32("ssm_norm.weight",{128}));
+                auto gateNorm=f32("ssm_norm.weight",{128});
+                if(fuse)headGate<true><<<dim3(32,1,batch),128,0,stream>>>(att,qkv+N,gateNorm,quant);
+                else headGate<><<<dim3(32,1,batch),128,0,stream>>>(att,qkv+N,gateNorm);
                 ssm+=3*N+A*128;
-                mv("ssm_out.weight",att,buf,A,H);
+                mv("ssm_out.weight",att,buf,A,H,false,fuse);
             }else{
-                mv("attn_q.weight",x,qkv,H,N);
-                mv("attn_k.weight",x,qkv+N,H,512);
-                mv("attn_v.weight",x,qkv+N+512,H,512);
+                mv("attn_q.weight",x,qkv,H,N,false,fuse);
+                mv("attn_k.weight",x,qkv+N,H,512,false,fuse);
+                mv("attn_v.weight",x,qkv+N+512,H,512,false,fuse);
                 rope<<<dim3(18,1,batch),256,0,stream>>>(qkv,qkv+N,qkv+N+512,kv,
                      f32("attn_q_norm.weight",{256}),f32("attn_k_norm.weight",{256}),step);
                 scores<<<dim3(MAXCTX/4,16,batch),128,0,stream>>>(qkv,kv,prob,step);
@@ -322,7 +348,7 @@ struct Decoder {
         if(tail){
             prefix="";
             mix4("output_hc_",true);
-            mv("output.weight",x,logits,H,V);
+            mv("output.weight",x,logits,H,V,false,fuse);
             maxima<<<dim3((V+1023)/1024,1,batch),256,0,stream>>>(logits,picks);
             winner<<<dim3(1,1,batch),256,0,stream>>>(picks,V);
         }
@@ -340,8 +366,18 @@ struct Decoder {
         prefix="blk.40.";
         draftInput<T><<<dim3(2,1,count),256,0,stream>>>(buf,hidden,h,words,step,
                 f32("nextn.enorm.weight",{H}),f32("nextn.hnorm.weight",{N}),chained);
-        draftEH<T><<<dim3(H/4,4,count),128,0,stream>>>(weight("nextn.eh_proj.weight",T,{2*H,H}),buf,h);
+        const auto *eh=weight("nextn.eh_proj.weight",T,{2*H,H});
+        if(block4){
+            for(int j=0;j<4;j++)quant8<<<dim3(2*H/512,1,count),128,0,stream>>>(quant+j,buf+2*H*j);
+            ehProposal4<<<dim3(H/4,4,count),128,0,stream>>>(eh,quant,h);
+        }else draftEH<T><<<dim3(H/4,4,count),128,0,stream>>>(eh,buf,h);
         auto linear=[&](string name,const float *src,float *dst,int n,int rows){
+            if(block4){
+                auto w=weight(name,Q8,{unsigned(n),unsigned(rows)});
+                quant8<<<dim3(n==256?1:n/512,1,count),n==256?64:128,0,stream>>>(quant,src);
+                moveProposal4<<<dim3(rows/4,1,count),128,0,stream>>>(w,quant,dst,n,rows,n==N);
+                return;
+            }
             if constexpr(T==Q8){mv(name,src,dst,n,rows);return;}
             const auto *w=weight(name,Q5K,{unsigned(n),unsigned(rows)});
             if(n>=512){
@@ -350,11 +386,11 @@ struct Decoder {
             }else gemv<Q5K><<<dim3(rows/4,1,count),128,0,stream>>>(w,src,dst,n,rows);
         };
         auto mix_draft=[&](string key,bool last=false){
-            norm4<<<dim3(4,1,count),256,0,stream>>>(xn,h,f32(key+"norm.weight",{N}));
+            norm4<><<<dim3(4,1,count),256,0,stream>>>(xn,h,f32(key+"norm.weight",{N}));
             linear(key+(last?"down.weight":"down_inject.weight"),xn,lo,N,last?256:260);
             if(T!=Q8||!fast)hcLow<<<dim3(1,1,count),288,0,stream>>>(lo);
             linear(key+"up.weight",lo,gate,256,N);
-            mix<<<dim3(8,1,count),256,0,stream>>>(x,xn,gate);
+            mix<><<<dim3(8,1,count),256,0,stream>>>(x,xn,gate);
         };
         mix_draft("hc_attn_");
         linear("attn_q.weight",x,qkv,H,N);
@@ -373,7 +409,8 @@ struct Decoder {
         prefix="";
         const auto *w=head?head:weight("output.weight",Q8,{H,V},true);
         quant8<<<4,128,0,stream>>>(quant,x);
-        mat8<H,true><<<shortlist/4,128,0,stream>>>(w,x,quant,logits,head?shortlist:V);
+        if(head4)moveProposal4<<<shortlist/4,128,0,stream>>>(w,quant,logits,H,shortlist);
+        else mat8<H,true><<<shortlist/4,128,0,stream>>>(w,x,quant,logits,head?shortlist:V);
         maxima<<<shortlist/1024,256,0,stream>>>(logits,picks);
         winner<<<1,256,0,stream>>>(picks,shortlist);
     }
@@ -687,10 +724,11 @@ static vector<int> read_vocab(const string& path){
     return ids;
 }
 static int app(int argc,char** argv){
-    if(argc<2)throw runtime_error("usage: jarvis-hip MODEL.gguf [--tokens 96] [--ctx 512] [--int8] [--mtp | --draft 1..4] [--draft-vocab FILE] [--eager] [--chat | --user-only] [--serial] [--no-checkpoints]");
+    if(argc<2)throw runtime_error("usage: jarvis-hip MODEL.gguf [--tokens 96] [--ctx 512] [--int8] [--mtp | --draft 1..4] [--draft-vocab FILE] [--draft-q4 head|block|all] [--no-fusion] [--eager] [--chat | --user-only] [--serial] [--no-checkpoints]");
     vector<int> vocab;
+    string draft4;
     int ctx=512,limit=96,mtp=0;
-    bool plain=false,quiet=false,variable=false,eager=false,fast=false,multi=false,serial=false,reuse=true,trace=false;
+    bool fusion=true,plain=false,quiet=false,variable=false,eager=false,fast=false,multi=false,serial=false,reuse=true,trace=false;
     for(int i=2;i<argc;i++){
         string a=argv[i];
         if(a=="--variable")variable=true;
@@ -698,6 +736,11 @@ static int app(int argc,char** argv){
         else if(a=="--mtp"&&!mtp)mtp=3;
         else if(a=="--trace-ids")trace=true;
         else if(a=="--draft-vocab"&&i+1<argc&&vocab.empty())vocab=read_vocab(argv[++i]);
+        else if(a=="--draft-q4"&&i+1<argc&&draft4.empty()){
+            draft4=argv[++i];
+            if(draft4!="head"&&draft4!="block"&&draft4!="all")throw runtime_error("expected head, block or all");
+        }
+        else if(a=="--no-fusion")fusion=false;
         else if(a=="--serial")serial=true;
         else if(a=="--chat")multi=true;
         else if(a=="--user-only")plain=true;
@@ -724,7 +767,7 @@ static int app(int argc,char** argv){
     double begin=now();
     GGUF file(argv[1]);
     Tokenizer tok(file);
-    Decoder d(file,eager,fast,mtp,vocab);
+    Decoder d(file,eager,fast,mtp,vocab,draft4,fusion);
     d.trace=trace;
     d.tiled=!serial;
     d.checkpoints=reuse;

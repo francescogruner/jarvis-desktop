@@ -23,6 +23,26 @@ class Single(unittest.TestCase):
             with self.assertRaises(ValueError):
                 Resident('bin', 'weights', 'hello', lanes=1, **kwargs)
 
+    def test_q4_proposals(self):
+        for mode in ('head', 'block', 'all'):
+            for cli in (Worker('bin', 'weights', True, draft=4, draft_q4=mode),
+                        Resident('bin', 'weights', 'ok', int8=True, draft=4, lanes=1,
+                                 ctx=512, draft_q4=mode)):
+                self.assertEqual(cli.args[cli.args.index('--draft-q4')+1], mode)
+        for enabled, depth, mode in ((False, 4, 'head'), (True, 0, 'all'), (True, 4, 'target')):
+            with self.assertRaises(ValueError):
+                Worker('bin', 'weights', enabled, draft=depth, draft_q4=mode)
+            with self.assertRaises(ValueError):
+                Resident('bin', 'weights', 'ok', lanes=1, ctx=512, int8=enabled, draft=depth,
+                         draft_q4=mode)
+
+    def test_unfused_reference(self):
+        ref = ([1, 2], b'hi', 1, {})
+        with patch.object(bs, 'measure', return_value=([ref]*4, {})) as measure:
+            list(bs.bench('engine', 'weights', [4], int8=True, draft_q4='all'))
+        self.assertEqual(measure.call_args_list[0].args[-1], ['--no-fusion'])
+        self.assertEqual(measure.call_args_list[1].args[-1], ['--draft-q4', 'all'])
+
     def test_median(self):
         samples = [dict(lanes=1, tokens=4, decode_tps=v, total_tps=v-1, accepted=1,
                         drafted=3) for v in (32, 99, 31)]

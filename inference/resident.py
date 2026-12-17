@@ -20,7 +20,7 @@ def line(text):
 class Resident:
     """Group requests received in the same event loop tick. No server, no disk cache."""
     def __init__(self, engine, model, system, *, lanes=4, ctx=2048, tokens=128,
-                 gpu=False, lazy=False, int8=False, mtp=False, draft=0, draft_vocab=None, timeout=120):
+                 gpu=False, lazy=False, int8=False, mtp=False, draft=0, draft_vocab=None, draft_q4=None, timeout=120):
         if not (1 <= lanes <= 128 and 128 <= ctx <= 131072 and (lanes+1)*ctx <= 262144
                 and 1 <= tokens < ctx and tokens <= 8192 and timeout > 0):
             raise ValueError('invalid budget')
@@ -35,6 +35,10 @@ class Resident:
             self.args.append('--mtp')
         if draft:
             self.args.extend(['--draft', str(draft)])
+        if draft_q4 is not None:
+            if draft_q4 not in ('head', 'block', 'all') or not (draft or mtp) or not int8:
+                raise ValueError('Q4 proposal mode requires INT8 and MTP')
+            self.args.extend(['--draft-q4', draft_q4])
         if draft_vocab is not None:
             if not (draft or mtp):
                 raise ValueError('draft vocabulary requires MTP')

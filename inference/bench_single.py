@@ -108,15 +108,22 @@ def summarize(timings, depth, int8, peak, pauses, ids):
                 digest=hashlib.sha256(json.dumps(ids).encode()).hexdigest())
 
 
-def bench(engine, model, depths, int8=False, available=None, draft_vocab=None):
-    baseline, direct = measure(engine, model, 0, int8, available)
+def bench(engine, model, depths, int8=False, available=None, draft_vocab=None,
+          draft_q4=None, no_fusion=False):
+    if draft_q4 is not None and (draft_q4 not in ('head', 'block', 'all') or not int8):
+        raise ValueError('invalid Q4 proposal mode or missing --int8')
+    baseline, direct = measure(engine, model, 0, int8, available, ['--no-fusion'] if int8 else [])
     yield direct
     extra = ['--draft-vocab', str(Path(draft_vocab).resolve(strict=True))] if draft_vocab else []
+    if draft_q4:
+        extra.extend(['--draft-q4', draft_q4])
+    if no_fusion:
+        extra.append('--no-fusion')
     for depth in depths:
         candidate, metrics = measure(engine, model, depth, int8, available, extra)
         if any(a[:3] != b[:3] for a, b in zip(baseline, candidate)):
             raise ValueError(f'draft {depth}: generated IDs, bytes or stopping reason changed')
-        yield metrics
+        yield dict(metrics, draft_q4=draft_q4, no_fusion=no_fusion)
 
 
 if __name__ == '__main__':
@@ -126,7 +133,10 @@ if __name__ == '__main__':
     parser.add_argument('--int8', action='store_true')
     parser.add_argument('--depths', type=int, nargs='+', choices=range(1, 5), default=[2, 4])
     parser.add_argument('--draft-vocab', type=Path)
+    parser.add_argument('--draft-q4', choices=('head', 'block', 'all'))
+    parser.add_argument('--no-fusion', action='store_true')
     args = parser.parse_args()
     for measurement in bench(args.engine, args.model, args.depths, args.int8,
-                             draft_vocab=args.draft_vocab):
+                             draft_vocab=args.draft_vocab, draft_q4=args.draft_q4,
+                             no_fusion=args.no_fusion):
         print(json.dumps(measurement), flush=True)

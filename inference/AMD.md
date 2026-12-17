@@ -4,7 +4,60 @@ Questo motore sperimentale genera testo con [Qwen4-35B-A3B](https://huggingface.
 
 Questo motore serve a sperimentare con i kernel su Linux e con richieste brevi. Il contesto massimo del percorso HIP è 1.024 token. Per conversazioni lunghe e più richieste concorrenti conviene mantenere il server Vulkan. Il modello predefinito dell'app resta selezionabile.
 
-## Ottimizzazioni HIP per Q8_0
+## Q4 per le proposte e verifica Q8_0
+
+Il modello principale continua a leggere i pesi Q8_0 e a scegliere il token su tutte le 248.320 voci. Con `--int8` mantiene la stessa quantizzazione delle attivazioni del riferimento. Le proposte usano copie separate a 4 bit in memoria GPU. Il GGUF resta aperto in sola lettura. Il codice in [amd_draft4.hpp](amd_draft4.hpp) conserva una scala FP16 ogni 32 valori e impacchetta due interi con segno in ciascun byte. Il formato è interno al processo.
+
+| Opzione | Parte in Q4 |
+| --- | --- |
+| Nessuna | Nessuna conversione dei pesi del predittore |
+| `--draft-q4 head` | Le righe selezionate dalla proiezione finale delle proposte |
+| `--draft-q4 block` | Le proiezioni Q8 dello strato di previsione 40, inclusi gli esperti |
+| `--draft-q4 all` | Entrambe |
+
+L'embedding condiviso, i parametri del router e le normalizzazioni conservano il formato originale. Le tre fusioni in [amd_ops.hpp](amd_ops.hpp) preparano le attivazioni INT8 direttamente durante la normalizzazione, la combinazione dei flussi residui e l'uscita della ricorrenza. Le proiezioni che consumano gli stessi dati riusano il risultato. Sono attive per Q8 con `--int8`. Per disattivarle passa `--no-fusion`.
+
+Dopo la compilazione descritta sotto, imposta `MODEL` al primo file Q8_0 e genera `vocab.txt` con 32.768 ID come nella sezione sulla selezione per frequenza.
+
+```sh
+python3 bench_single.py ./jarvis-hip "$MODEL" --int8 --depths 4 --draft-vocab vocab.txt --draft-q4 all
+python3 bench_equivalence.py ./jarvis-hip "$MODEL" vocab.txt --draft-q4 all
+```
+
+Entrambe le prove usano il percorso diretto senza fusioni per il controllo e interrompono il confronto se cambiano ID, byte o arresto. Il secondo script esegue anche le dodici richieste JSON in italiano e tre ripetizioni per ciascuna delle ultime tre richieste in [bench_hip.py](bench_hip.py), con un limite di 384 token. Per il server locale e il client `Resident` esiste anche il parametro Python `draft_q4`. Va impostato all'avvio insieme a `int8=True` e a una profondità di previsione. Il server HTTP non consente di cambiare questa impostazione nel messaggio del client.
+
+### Generazione su una sessione
+
+[Velocità, accettazioni, temperature e impronte degli ID](predictions.csv). A parità di modello Q8_0, profilo energetico e limite CPU pari all'82% di un core, ogni serie parte con un processo nuovo e una richiesta da 32 token. La mediana esclude il riscaldamento e usa tre richieste separate con limite 512. La domanda Python `is_prime` è la stessa della sezione successiva. Le risposte terminano spontaneamente a 280 token. Il controllo diretto e il predittore Q8 usano il binario precedente (`shared17`). Le altre prove usano il binario intermedio `qd18` e la versione con fusioni `fuse18`.
+
+| Previsione | Fusioni | Accettati | Mediana token/s | Con domanda | Picco CPU o GPU |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Disattivata | No | — | 42,14 | 41,04 | 66,25 °C |
+| Q8 | No | 202/300 | 83,14 | 78,78 | 70,13 °C |
+| Testa Q4 | No | 200/308 | 83,13 | 78,76 | 74,38 °C |
+| Strato Q4 | No | 199/312 | 84,11 | 79,55 | 68,75 °C |
+| Entrambi Q4 | No | 199/312 | 84,88 | 80,32 | 69,75 °C |
+| Q8 | Sì | 202/300 | 79,11 | 75,02 | 69,88 °C |
+| Testa Q4 | Sì | 200/308 | 83,81 | 79,43 | 70,00 °C |
+| Entrambi Q4 | Sì | 199/312 | 85,87 | 81,19 | 69,50 °C |
+
+«Con domanda» include l'elaborazione dell'input a modello caricato. Il conteggio delle proposte include i candidati scartati al primo disaccordo. Le differenze di qualche token al secondo vanno lette con cautela. I servizi della macchina restavano attivi e l'ordine delle prove era fisso. I confronti riguardano il percorso Q8 con attivazioni INT8. Non misurano la qualità generale rispetto ai pesi BF16.
+
+Abbiamo ripetuto la configurazione con le tre fusioni e con entrambe le proiezioni predittive in Q4. Il secondo processo ha ottenuto 73,05, 85,71 e 85,67 token/s. La mediana delle sei generazioni delle due serie è **85,69 token/s**. Nella variante sperimentale `wide18` abbiamo raddoppiato da quattro a otto le righe per gruppo nelle proiezioni Q8 su più colonne e negli esperti accoppiati. Il risultato di 86,25 token/s in una sola serie è troppo vicino alla variabilità osservata per scegliere questa variante al posto di quella verificata sull'intero insieme di prove.
+
+### Quanto conta la prevedibilità del testo
+
+[Il controllo su 21 richieste](bench_equivalence.py) ha prodotto 2.475 token per percorso. ID, byte emessi e arresto coincidevano in tutte le risposte. Il test esatto delle 12 richieste JSON in italiano ha dato 10/12 in entrambi i percorsi, con errori nei casi 9 e 11. Le nove prove restanti usano gli stessi tre testi del banco italiano, tre volte ciascuno, con una sessione attiva e quattro proposte. I picchi termici durante il confronto sono stati 68,25 °C in modalità diretta e 71,38 °C in modalità accelerata.
+
+| Richiesta | Token emessi | Proposte accettate | Q8 diretto | Q4 predittivo e Q8 di verifica | Fine |
+| --- | ---: | ---: | ---: | ---: | --- |
+| Aurore polari | 188 | 13/40 | 42,02 | 44,09 | Spontanea |
+| Biblioteca sul mare | 214 | 5/16 | 42,19 | 42,85 | Spontanea |
+| Elenco di numeri | 384 | 304/304 | 42,10 | 118,09 | Limite di token |
+
+Le due colonne di velocità riportano la mediana in token/s. L'elenco ha ottenuto 107,81, 118,09 e 118,53 token/s. La misura riguarda una sequenza ripetitiva e si è fermata al limite della prova. Non dimostra il completamento dell'elenco o il superamento dei 102,9 token/s sul problema Python. Nel testo libero la regola di interruzione delle proposte è intervenuta per la bassa percentuale di accettazioni. Per il dettaglio del metodo vedi [i confronti sullo stesso modello](#q8_0-e-sessione-singola).
+
+## Serie precedente con Q8_0
 
 **84,28 token/s di mediana su nove generazioni** nella prova Python descritta sotto. Una sola sessione, 280 token emessi per risposta, ragionamento incluso. Il picco di velocità è stato 85,03 token/s. I tempi di generazione escludono il primo token e il caricamento. Le tre mediane che includono l'elaborazione della domanda a modello caricato sono 73,14, 79,77 e 79,93 token/s.
 
@@ -70,7 +123,7 @@ Il test attende una lettura sotto 60 °C prima di avviare ogni processo. Durante
 ### Ottimizzazioni disponibili
 
 - `--draft N` sceglie da una a quattro proposte. `--mtp` equivale a `--draft 3`. I kernel HIP condividono la lettura delle matrici tra due, tre, quattro o cinque posizioni del verificatore. Ogni proposta alimenta la successiva sulla GPU e il blocco torna insieme alla CPU. Il modello principale conserva l'ultima parola su ogni ID.
-- `--draft-vocab FILE` sceglie gli ID della sola testa predittiva. Il modello principale continua a confrontare tutto il vocabolario. Il binario controlla gli ID e le dimensioni, poi raccoglie le righe Q8 in una matrice separata. Il file deve avere da 1.024 a 32.768 ID distinti e una dimensione multipla di 1.024. Non sono ammessi token di controllo.
+- `--draft-vocab FILE` sceglie gli ID della sola testa predittiva. Il modello principale continua a confrontare tutto il vocabolario. Il binario controlla gli ID e le dimensioni, poi raccoglie le righe in una matrice separata per il predittore. Il file deve avere da 1.024 a 32.768 ID distinti e una dimensione multipla di 1.024. Non sono ammessi token di controllo.
 - Le stesse opzioni sono disponibili in [local_api.py](local_api.py) e come parametri `draft` e `draft_vocab` di [Resident](resident.py). Restano disattivate all'avvio.
 
 Per costruire la lista da testo UTF-8 pubblico, esterno alle prove, usa [draft_vocab.cpp](draft_vocab.cpp). La frequenza è calcolata sui token del modello. Tieni esclusi conversazioni, dati privati, domande e risposte della valutazione.
@@ -188,7 +241,7 @@ Senza argomenti il test usa valori sintetici. Il file di campioni facoltativo co
 - `amd.hip` gestisce i tensori, la memoria, le sequenze di operazioni HIP Graph e la cache del prefisso di sistema. Conserva uno stato ricorrente e la memoria di attenzione per quel prefisso. Ogni richiesta genera nuovamente il testo. Un cambio di istruzioni ricostruisce il prefisso.
 - Il motore elabora il testo in ingresso in gruppi di 16, 4 o 1 token della stessa richiesta. Il kernel `fourQ8` legge una porzione dei pesi per quattro posizioni alla volta. Le convoluzioni temporali e lo stato ricorrente avanzano in ordine e l'attenzione resta causale. Il percorso `--serial` usa un token alla volta per l'ingresso.
 - Quattro copie dello stato sulla GPU consentono di riprendere da un prefisso già calcolato. Il confronto richiede la corrispondenza esatta di tutti gli ID dei token precedenti. Il motore scarta la copia meno usata di recente e invalida tutte le copie se cambia il sistema. Le copie occupano in totale fino a 412,375 MiB con la capacità di 1.024 token (540,375 MiB con MTP) e vivono nel processo del singolo utente. Per disattivarle usa `--no-checkpoints`.
-- `amd_ops.hpp` contiene i kernel. La rete usa quattro flussi residui, 30 strati ricorrenti e 10 di attenzione causale. Il router sceglie otto esperti e usa anche quello condiviso. La tabella degli n-grammi IQ4_NL, Q8 o BF16 rimane mappata dal file. Per ogni token vengono lette le 16 righe necessarie.
+- `amd_ops.hpp` contiene i kernel principali e `amd_draft4.hpp` le proiezioni Q4 del predittore. La rete usa quattro flussi residui, 30 strati ricorrenti e 10 di attenzione causale. Il router sceglie otto esperti e usa anche quello condiviso. La tabella degli n-grammi IQ4_NL, Q8 o BF16 rimane mappata dal file. Per ogni token vengono lette le 16 righe necessarie.
 - `--int8` quantizza gruppi di 32 attivazioni ed esegue prodotti scalari su byte con le istruzioni AMD. Riordina i pesi Q8 in memoria, separando scale e valori. La quantizzazione e l'ordine delle somme possono cambiare le risposte. Per confrontare i calcoli con attivazioni in virgola mobile togli l'opzione. Con `--eager` si possono studiare i singoli lanci dei kernel.
 
 Il calcolo è scritto in C++17 e HIP. Il binario usa il runtime ROCm e PCRE2 a 8 bit. Non richiede libllama, ggml o PyTorch. I pesi preaddestrati sono esterni. Per il disegno abbiamo studiato l'architettura Qwen4, [l'implementazione di riferimento](https://github.com/ggml-org/llama.cpp/blob/8e821c7292c94a291e9b8e8ae4b4bf0debcb0e5b/src/models/qwen4exp.cpp), il caricamento selettivo di [ds4](https://github.com/antirez/ds4) e le misure di riuso in [kimi-k3-in-c](https://github.com/FareedKhan-dev/kimi-k3-in-c).

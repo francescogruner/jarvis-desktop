@@ -1,6 +1,7 @@
 // Check the fast paths against the simple HIP operators using
 // exactly representable integer inputs, so activation rounding is not in the comparison.
 #include "amd_ops.hpp"
+#include "amd_draft4.hpp"
 #include <cstdio>
 #include <vector>
 #include <random>
@@ -161,6 +162,89 @@ static void testRoutes(){
     HIP(hipFree(shared)); HIP(hipFree(q)); HIP(hipFree(routes)); HIP(hipFree(pairs));
     puts("expert pairs bitwise match for 2..5 positions");
 }
+static void testActivationFusion(){
+    constexpr int count=5, size=count*STRIDE;
+    std::vector<float> sample(size);
+    std::mt19937 rnd(484);
+    for(auto &v:sample)v=float(int(rnd()%2001)-1000)/317.f;
+    float *x,*tmp,*out;
+    Quant *ref,*fused;
+    HIP(hipMalloc(&x,size*sizeof(float)));
+    HIP(hipMalloc(&tmp,size*sizeof(float))); HIP(hipMalloc(&out,size*sizeof(float)));
+    HIP(hipMalloc(&ref,count*8*sizeof(Quant))); HIP(hipMalloc(&fused,count*8*sizeof(Quant)));
+    HIP(hipMemcpy(x,sample.data(),size*sizeof(float),hipMemcpyHostToDevice));
+    auto compare=[&](int n){
+        quant8<<<dim3(n/512,1,count),128>>>(ref,out);
+        HIP(hipGetLastError());
+        for(int p=0;p<count;p++){
+            Quant a{},b{};
+            HIP(hipMemcpy(&a,ref+8*p,sizeof(Quant),hipMemcpyDeviceToHost));
+            HIP(hipMemcpy(&b,fused+8*p,sizeof(Quant),hipMemcpyDeviceToHost));
+            if(std::memcmp(a.data,b.data,n)||std::memcmp(a.scale,b.scale,n/32*sizeof(float)))
+                throw std::runtime_error("fused activation mismatch");
+        }
+    };
+    norm4<><<<dim3(4,1,count),256>>>(out,x,x);
+    norm4<true><<<dim3(4,1,count),256>>>(tmp,x,x,fused);
+    compare(N);
+    mix<><<<dim3(8,1,count),256>>>(out,x,x);
+    mix<true><<<dim3(8,1,count),256>>>(tmp,x,x,fused);
+    compare(H);
+    HIP(hipMemcpy(out,x,size*sizeof(float),hipMemcpyDeviceToDevice));
+    HIP(hipMemcpy(tmp,x,size*sizeof(float),hipMemcpyDeviceToDevice));
+    headGate<><<<dim3(32,1,count),128>>>(out,x,x);
+    headGate<true><<<dim3(32,1,count),128>>>(tmp,x,x,fused);
+    compare(A);
+    HIP(hipFree(x)); HIP(hipFree(tmp)); HIP(hipFree(out));
+    HIP(hipFree(ref)); HIP(hipFree(fused));
+    puts("activation bytes and scales match for all three fusions");
+}
+static void testDraft4(){
+    constexpr int rows=128,groups=rows*(H/32),bytes4=groups*18;
+    Byte *gguf,*matrix,*full,*head;
+    float *x,*out;
+    int *remap;
+    Quant *q;
+    std::vector<Byte> src(34*groups),saved(src.size()),packed(bytes4),other(bytes4);
+    std::vector<float> values(H),expected(rows),actual(rows);
+    std::vector<int> ids(rows);
+    for(int i=0;i<H;i++)values[i]=i%32==0?127.f:float((71*i%253)-126);
+    for(int r=0;r<rows;r++){
+        ids[r]=rows-1-r;
+        for(int j=0;j<H;j++){
+            int g=(r*H+j)/32;
+            src[g*34]=0;
+            src[g*34+1]=0x20; // half 1/128
+            int v=j<32?0:(j%32==0?-8:((j+3*r)%16)-8);
+            src[g*34+2+j%32]=Byte(v);
+            expected[ids[r]]+=float(v)*values[j]/128.f;
+        }
+    }
+    HIP(hipMalloc(&gguf,src.size())); HIP(hipMalloc(&matrix,bytes4));
+    HIP(hipMalloc(&head,bytes4)); HIP(hipMalloc(&full,V*(H/16)+rows*H));
+    HIP(hipMalloc(&x,H*sizeof(float))); HIP(hipMalloc(&q,sizeof(Quant)));
+    HIP(hipMalloc(&remap,rows*sizeof(int))); HIP(hipMalloc(&out,rows*sizeof(float)));
+    HIP(hipMemcpy(gguf,src.data(),src.size(),hipMemcpyHostToDevice));
+    HIP(hipMemcpy(x,values.data(),H*sizeof(float),hipMemcpyHostToDevice));
+    HIP(hipMemcpy(remap,ids.data(),rows*sizeof(int),hipMemcpyHostToDevice));
+    repackProposal4<<<groups/128,128>>>(gguf,matrix,0,groups,groups);
+    repack8<<<groups/16,256>>>(reinterpret_cast<uint16_t*>(gguf),
+                               reinterpret_cast<uint16_t*>(full),groups,V*(H/32));
+    headProposal4<<<rows,H/32>>>(full,head,nullptr,rows);
+    HIP(hipMemcpy(packed.data(),matrix,bytes4,hipMemcpyDeviceToHost));
+    HIP(hipMemcpy(other.data(),head,bytes4,hipMemcpyDeviceToHost));
+    if(packed!=other)throw std::runtime_error("Q4 projection layout mismatch");
+    headProposal4<<<rows,H/32>>>(full,head,remap,rows);
+    quant8<<<4,128>>>(q,x);
+    moveProposal4<<<rows/4,128>>>(head,q,out,H,rows);
+    HIP(hipGetLastError());
+    HIP(hipMemcpy(actual.data(),out,rows*sizeof(float),hipMemcpyDeviceToHost));
+    HIP(hipMemcpy(saved.data(),gguf,src.size(),hipMemcpyDeviceToHost));
+    if(actual!=expected||src!=saved)throw std::runtime_error("draft Q4 arithmetic or source mismatch");
+    HIP(hipFree(gguf)); HIP(hipFree(matrix)); HIP(hipFree(full)); HIP(hipFree(head));
+    HIP(hipFree(q)); HIP(hipFree(x)); HIP(hipFree(out)); HIP(hipFree(remap));
+    puts("draft Q4 layout, zero blocks, row remap and signed dots OK");
+}
 template<int T> void run(int n,float* dst,const float* x,Quant *q,Byte *gpu,Byte *temp) {
     std::mt19937 rnd(704+T);
     std::vector<Byte>w(TEST_ROWS*bytes<T>(n));
@@ -202,6 +286,8 @@ int main() {
         HIP(hipMalloc(&q,sizeof(Quant)));
         HIP(hipMalloc(&gpu,TEST_ROWS*bytes<Q8>(H)));
         HIP(hipMalloc(&temp,TEST_ROWS*bytes<Q8>(H)));
+        testDraft4();
+        testActivationFusion();
         testDelta();
         testRoutes();
         run<Q8>(512,dst,x,q,gpu,temp);

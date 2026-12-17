@@ -50,7 +50,7 @@ def request_line(data):
 
 
 class Worker:
-    def __init__(self, engine, gguf, int8, *, mtp=False, draft=0, draft_vocab=None):
+    def __init__(self, engine, gguf, int8, *, mtp=False, draft=0, draft_vocab=None, draft_q4=None):
         self.args = [str(Path(engine).resolve()), str(Path(gguf).resolve()),
                      '--chat', '--ctx', '512', '--tokens', '256']
         if type(draft) is not int or not 0 <= draft <= 4 or (mtp and draft):
@@ -59,6 +59,10 @@ class Worker:
             self.args.append('--mtp')
         if draft:
             self.args.extend(['--draft', str(draft)])
+        if draft_q4 is not None:
+            if draft_q4 not in ('head', 'block', 'all') or not (draft or mtp) or not int8:
+                raise ValueError('Q4 proposal mode requires INT8 and MTP')
+            self.args.extend(['--draft-q4', draft_q4])
         if draft_vocab is not None:
             if not (draft or mtp):
                 raise ValueError('draft vocabulary requires MTP')
@@ -220,10 +224,12 @@ if __name__ == '__main__':
     mode.add_argument('--mtp', action='store_true')
     mode.add_argument('--draft', type=int, choices=range(1, 5), default=0)
     parser.add_argument('--draft-vocab', type=Path)
+    parser.add_argument('--draft-q4', choices=('head', 'block', 'all'))
     parser.add_argument('--port', type=int, default=8745)
     options = parser.parse_args()
     key = os.getenv('JARVIS_LOCAL_KEY', '')
     app = application(Worker(options.engine, options.gguf, options.int8, mtp=options.mtp,
-                             draft=options.draft, draft_vocab=options.draft_vocab), key)
+                             draft=options.draft, draft_vocab=options.draft_vocab,
+                             draft_q4=options.draft_q4), key)
     web.run_app(app, host='127.0.0.1', port=options.port, handler_cancellation=True,
                 access_log=None, print=None)

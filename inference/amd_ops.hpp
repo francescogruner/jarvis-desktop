@@ -21,6 +21,7 @@ constexpr int FACTORS=A+H+32, LAYER_SAVE=3*N+FACTORS, SAVE=9*N+30*LAYER_SAVE;
 constexpr int STRIDE=9*H, BLOCK=16;
 struct Step { int pos,id; Byte ple[16*256]; };
 struct Pick { float score; int id; };
+struct Quant { alignas(16) int data[N/4]; float scale[N/32]; };
 struct Routes { int index[8]; float coeff[8]; };
 __device__ __constant__ int8_t levels[16]={-127,-104,-83,-65,-49,-35,-22,-10,1,13,25,38,53,69,89,113};
 
@@ -147,13 +148,27 @@ template<int EMB,int PLE> __global__ void embed(const Byte *words,const Step *p,
     e[i]=unpack<PLE>(p->ple,i);
     for(int k=0;k<4;k++)h[k*H+i]=v;
 }
-__global__ void norm4(float *out,const float *x,const float *weight){
+// Fuse the INT8 activation pack into its producer. One wave covers a
+// complete group of 32 contiguous values, with the same scale as quant8.
+DEV void emitQuant(Quant *q,int i,float value){
+    float top=fabsf(value);
+    #pragma unroll
+    for(int s=16;s;s>>=1)top=fmaxf(top,__shfl_xor(top,s,32));
+    float mul=top==0.f?0.f:127.f/top;
+    reinterpret_cast<Byte*>(q->data)[i]=Byte(__float2int_rn(value*mul));
+    if(!(i&31))q->scale[i/32]=top/127.f;
+}
+template<bool PACK=false> __global__ void norm4(float *out,const float *x,const float *weight,Quant *q=nullptr){
     out+=blockIdx.z*STRIDE; x+=blockIdx.z*STRIDE;
     int t=threadIdx.x,b=blockIdx.x*H+t;
     float ss=0;
     for(int j=b;j<b+H;j+=256)ss+=x[j]*x[j];
     float r=rsqrtf(reduce<256>(ss)/H+1e-6f);
-    for(int j=b;j<b+H;j+=256)out[j]=x[j]*r*weight[j];
+    for(int j=b;j<b+H;j+=256){
+        float v=x[j]*r*weight[j];
+        out[j]=v;
+        if constexpr(PACK)emitQuant(q+blockIdx.z*8,j,v);
+    }
 }
 __global__ void hcLow(float* x){
     x+=blockIdx.z*STRIDE;
@@ -161,12 +176,13 @@ __global__ void hcLow(float* x){
     float a=x[i]*.25f;
     x[i]=i<256?swish(a):a;
 }
-__global__ void mix(float* out,const float* x,const float* gates){
+template<bool PACK=false> __global__ void mix(float* out,const float* x,const float* gates,Quant *q=nullptr){
     out+=blockIdx.z*STRIDE; x+=blockIdx.z*STRIDE; gates+=blockIdx.z*STRIDE;
     int i=blockIdx.x*blockDim.x+threadIdx.x;
     float a=0;
     for(int j=i;j<N;j+=H)a+=x[j]*sig(gates[j]);
     out[i]=a*.25f;
+    if constexpr(PACK)emitQuant(q+blockIdx.z*8,i,a*.25f);
 }
 __global__ void inject4(float *h,const float* y,const float* inject){
     h+=blockIdx.z*STRIDE; y+=blockIdx.z*STRIDE; inject+=blockIdx.z*STRIDE;
@@ -206,7 +222,6 @@ __global__ void repack8(const uint16_t *src, uint16_t *out, int groups, int offs
     if((t&15)==0)out[t/16]=src[t/16*17];
     out[offset+t]=src[t/16*17+1+t%16];
 }
-struct Quant { alignas(16) int data[N/4]; float scale[N/32]; };
 DEV int qbyte(float f,float s){
     return __float2int_rn(f*s)&255;
 }
@@ -332,11 +347,13 @@ __global__ void commitDelta(float *state,const float *save,int used,bool restore
     }
     target[3*N+i]=s;
 }
-__global__ void headGate(float *out,const float* z,const float* weight) {
+template<bool PACK=false> __global__ void headGate(float *out,const float* z,const float* weight,Quant *q=nullptr) {
     out+=blockIdx.z*STRIDE; z+=blockIdx.z*STRIDE;
     int i=blockIdx.x*128+threadIdx.x;
     float x=out[i];
-    out[i]=x*rsqrtf(reduce<128>(x*x)/128+1e-6f)*weight[threadIdx.x]*sig(z[i]);
+    float v=x*rsqrtf(reduce<128>(x*x)/128+1e-6f)*weight[threadIdx.x]*sig(z[i]);
+    if constexpr(PACK)emitQuant(q+blockIdx.z*8,i,v);
+    else out[i]=v;
 }
 // For the supported short context every causal key is selected. Layer
 // indexers are unnecessary when the context fits inside their top-k.
