@@ -83,6 +83,46 @@ class Casi(unittest.IsolatedAsyncioTestCase):
         self.agente = pc.Agente(self.m,self.notifica,only=only)
         return self.agente
 
+    async def test_finestra_attiva_senza_prima_inferenza(self):
+        a=self.crea(azione('usa'),azione('fine',0,'Blu'))
+        await a.start('In questa finestra seleziona Verde e controlla')
+        self.assertEqual(self.events[-1][:2],('finePC','Blu'))
+        self.assertEqual(len(self.m.richieste),2)
+        self.assertEqual(self.m.richieste[0]['programmi'],[])
+        self.assertEqual(self.m.richieste[1]['stato_iniziale'],'Testo di prova')
+        self.assertEqual(self.approvati,[True,True])
+
+    async def test_vincolo_attiva_non_sceglie_altra_app(self):
+        a=self.crea(azione('apri',0))
+        await a.start('In questa finestra scegli il colore')
+        self.assertEqual(self.events[-1][0],'errorePC')
+        self.assertFalse(self.ui.eseguiti)
+        self.ui.win['focus']=False
+        await a.start('In questa finestra scegli il colore')
+        self.assertIn('Porta davanti',self.events[-1][1])
+        self.assertEqual(len(self.m.richieste),1)
+
+    async def test_notifica_lettura_solo_locale(self):
+        a=self.crea(azione('usa'),azione('fine',0,'Blu'))
+        async def consentita(agent,w):
+            return await agent._leggi(w)
+        a.lettura_locale=consentita
+        a.drive=True
+        self.ui.items[0].update(x=10,y=10,width=5,height=5)
+        # Nessun input fisico. Ferma il lavoro alla prima proposta.
+        self.confirm=False
+        with patch.object(a,'_usa',side_effect=pc.Interrotto('Gesto bloccato')) as usa:
+            await a.start('In questa finestra scegli Verde')
+            usa.assert_awaited_once()
+        self.assertFalse(self.approvati)
+        self.assertFalse(self.arrivato.is_set())
+        self.assertEqual(self.events[-1][1],'Gesto bloccato')
+        self.m.cloud=True
+        self.confirm=True
+        await a.start('In questa finestra scegli Verde')
+        self.assertEqual(self.approvati,[True])
+        self.assertFalse(self.ui.eseguiti)
+
     async def test_ciclo(self):
         a = self.crea(azione('osserva'),azione('usa'),azione('fine',0,'Blu'))
         await a.start('Seleziona il colore e leggimi il risultato')

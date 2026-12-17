@@ -79,6 +79,14 @@ Il connettore locale accetta solo il loopback. Verifica che il tuo server esegua
 
 Il microfono continua ad ascoltare mentre senti la risposta. Vosk trascrive in italiano, il modello locale distingue una domanda da un incarico sul PC e la voce di Windows legge una frase alla volta. Prova a chiedere «Come si formano le nuvole?» e poi di’ «Fermati» durante la risposta. Jarvis cerca di distinguere una correzione da un breve «va bene». Se il microfono si scollega, la sessione si ferma.
 
+#### Rettifiche e finestra attiva
+
+Prova con una finestra di lettura già aperta. Di’ «Apri il calendario, anzi no» per annullare, oppure «Apri il calendario, anzi mostrami la calcolatrice» per sostituire la richiesta prima della fine della frase. Servono due istruzioni riconoscibili. In caso di dettatura ambigua o correzione incompleta Jarvis può fermarsi. Un movimento già avvenuto può aver cambiato la vista.
+
+Con «In questa finestra seleziona il secondo elemento» Jarvis identifica la finestra in primo piano e limita l’incarico a quella finestra. Se la finestra sparisce o cambia titolo si ferma. Per controllare una variazione su più passaggi confronta anche lo stato iniziale. I passaggi che richiedono approvazione mantengono le rispettive conferme.
+
+Con voce italiana locale, monitor intero condiviso, movimenti anticipati, mouse e clic rapido attivi, «Scorri in basso» usa una sola volta la rotella. «Pagina giù» usa la tastiera solo su un controllo in sola lettura che ha già il focus. Per questi comandi brevi basta il riconoscimento locale. Se la destinazione è incerta, Jarvis si ferma.
+
 #### Modello vocale full duplex facoltativo
 
 Seleziona **Collega un modello vocale full duplex** e scegli il motore. Vosk continua a trascrivere la voce per il pianificatore. L’audio prodotto dal modello vocale non può approvare gesti o impartire comandi. Usa le cuffie per ridurre il ritorno acustico.

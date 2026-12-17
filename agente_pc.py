@@ -108,6 +108,11 @@ def _pulito(value, limite=500):
     return ' '.join(str(value).split())[:limite]
 
 
+_QUI = re.compile(
+    r'(?i)^(?:(?:ehi )?(?:jarvis|giarvis|jervis)[, ]+)?(?:per favore[, ]+)?'
+    r'(?:in questa finestra|nella finestra (?:attiva|in primo piano|corrente))[, :]+\S')
+
+
 def _finestra_utilizzabile(w):
     # Le videate del Pannello di controllo sono ospitate dalla shell. Questo
     # non concede al modello l'avvio di Explorer con argomenti o percorsi.
@@ -187,6 +192,7 @@ class Agente:
     def __init__(self, m, emit, only=0, visual=None, preview=None):
         self.visual = visual
         self.preview = preview
+        self.lettura_locale = None
         self.drive = False
         self.rapido = False
         self.hide_preview = None
@@ -310,7 +316,7 @@ class Agente:
         return current
 
     async def _leggi(self, w):
-        # Si arriva qui solo dopo conferma per la finestra corrente.
+        # Consenso sulla finestra corrente, oppure ambito locale verificato.
         await self._stessa(w)
         scan = await helper('scan', self.only, win=w['key'])
         text = await helper('read', self.only, win=w['key'])
@@ -424,7 +430,7 @@ class Agente:
                 return azione+' · vista aggiornata'+(' · comparsi: '+nuovi if nuovi else ''), aggiornata
         raise Interrotto('Windows ha ricevuto il gesto ma la vista non è cambiata. Mi fermo per non ripeterlo.')
 
-    async def _prossimo(self, goal, apps, windows, vista, storia):
+    async def _prossimo(self, goal, apps, windows, vista, storia, iniziale=None):
         # I titoli di altre finestre possono includere informazioni personali.
         # Prima del consenso passano solo i nomi delle app e le coincidenze
         # con parole già pronunciate dall'utente, mai il resto del titolo.
@@ -438,6 +444,9 @@ class Agente:
         if vista:
             dati.update(vista=_appw(vista.win), contenuto=vista.text[:2900], controlli=[
                 [i, x['kind'], x['name'][:97]] for i,x in enumerate(vista.items)])
+        if vista and iniziale and vista.win['key']==iniziale.win['key'] and vista is not iniziale:
+            dati['stato_iniziale']=iniziale.text[:700]
+            dati['progressione']='Per le variazioni relative parti dallo stato iniziale. Calcola solo ciò che manca.'
         if vista and storia and ' · vista aggiornata' in storia[-1]:
             dati['verifica'] = ('Il gesto è già avvenuto. Se lo stato richiesto ora è visibile rispondi fine. '
                                 'Controllare o leggere significa osservare, NON premere di nuovo. '
@@ -481,7 +490,7 @@ class Agente:
             raise Interrotto('Il passaggio proposto non corrisponde alla vista attuale.')
         return risposta
 
-    async def _verifica(self, goal, prima, dopo, esito):
+    async def _verifica(self, goal, prima, dopo, esito, iniziale=None):
         # Dopo ogni gesto verifichiamo il risultato prima di proporre altre azioni.
         prima_set={(i['kind'],i['name']) for i in prima.items}
         dopo_set={(i['kind'],i['name']) for i in dopo.items}
@@ -490,7 +499,12 @@ class Agente:
                     scomparsi=[n[:110] for _,n in sorted(prima_set-dopo_set)[:10]],
                     contenuto=dopo.text[:2200],
                     controlli=[[n,x['kind'],x['name'][:70]] for n,x in enumerate(dopo.items[:40])])
+        dati['stato_precedente']=prima.text[:700]
+        if iniziale and iniziale.win['key']==dopo.win['key']:
+            dati['stato_iniziale']=iniziale.text[:700]
         dati['istruzioni'] = (
+            'Confronta lo stato iniziale e quello attuale per le variazioni relative. '
+            'Il solo cambio di stato non prova il completamento. '
             'Verifica l’intero obiettivo sulla vista successiva al gesto. Nessun altro gesto è permesso qui. '
             'Se raggiunto rispondi {"azione":"fine","testo":"risposta completa","prova":"citazione breve ed esatta dalla nuova vista"}. '
             'Se restano passi da fare rispondi {"azione":"continua"}. Se incerto usa chiarisci.')
@@ -535,14 +549,22 @@ Se non è finito usa {"azione":"continua"}. Per chiedere aiuto usa {"azione":"ch
         return _pulito(text,1250)
 
     async def _ciclo(self, goal):
-        if self.rapido and self.drive and not getattr(self,'ponte',False):
+        if self.rapido and self.drive and not getattr(self,'ponte',False) and not _QUI.match(goal):
             from clic_visivo import rapido
             esito = await rapido(self,goal)
             if esito is not None:
                 return esito
         # only vincola tutte le operazioni al processo di un singolo laboratorio.
-        apps = () if self.only else await catalogo.applicazioni()
+        qui=bool(_QUI.match(goal)) and not getattr(self,'ponte',False)
+        apps = () if self.only or qui else await catalogo.applicazioni()
         windows = await self._finestre()
+        legata=None
+        if qui:
+            attive=[w for w in windows if w.get('focus') is True]
+            if len(attive)!=1:
+                raise Interrotto('Porta davanti la finestra che intendi usare e riprova.')
+            legata=attive[0]['key']
+            windows=attive
         app = _app_esatta(goal, apps)
         if app:
             live = [w for w in windows if app.corrisponde(w)]
@@ -555,13 +577,22 @@ Se non è finito usa {"azione":"continua"}. Per chiedere aiuto usa {"azione":"ch
             return await self._avvia(apps[web['indice']], web['testo'], goal, windows)
 
         storia, visitati = [], set()
-        vista = None
+        vista = iniziale = None
         for passo in range(LIMITE):
             if passo:
                 windows = await self._finestre()
+                if qui:
+                    windows=[w for w in windows if w['key']==legata]
+                    if len(windows)!=1:
+                        raise Interrotto('La finestra iniziale è cambiata. Verifica prima di continuare.')
             if vista and not any(w['key'] == vista.win['key'] for w in windows):
                 raise Interrotto('È cambiata la finestra. Controlla il PC prima di riprovare.')
-            decisione = await self._prossimo(goal, apps, windows, vista, storia)
+            if qui and not passo:
+                decisione={'azione':'osserva','indice':0}
+            else:
+                decisione = await self._prossimo(goal, apps, windows, vista, storia, iniziale)
+            if qui and decisione.get('azione') not in ('osserva','usa','indica','fine','chiarisci'):
+                raise Interrotto('Il passaggio proposto esce dalla finestra scelta.')
             op, i = decisione.get('azione'), decisione.get('indice')
             value = decisione.get('testo','')
             if not isinstance(value,str):
@@ -603,9 +634,16 @@ Se non è finito usa {"azione":"continua"}. Per chiedere aiuto usa {"azione":"ch
                 vista = None
             elif op == 'osserva':
                 nome_modello = 'OpenAI' if getattr(self.m,'cloud',False) is True else 'il modello locale'
-                await self._approva('Leggo con '+nome_modello+' il testo e i controlli visibili di «'
-                                    +_pulito(w['title'],110)+'» per questo incarico?')
-                vista = await self._leggi(w)
+                vista=None
+                if (qui and not passo and self.lettura_locale and self.drive and
+                        not getattr(self.m,'cloud',False) and not getattr(self,'ponte',False)):
+                    vista=await self.lettura_locale(self,w)
+                    self._attivo()
+                if vista is None:
+                    await self._approva('Leggo con '+nome_modello+' il testo e i controlli visibili di «'
+                                        +_pulito(w['title'],110)+'» per questo incarico?')
+                    vista = await self._leggi(w)
+                iniziale=vista
                 esito = 'Vista disponibile · '+_appw(w)
                 if not vista.items:
                     from clic_visivo import possibile, clic
@@ -617,7 +655,7 @@ Se non è finito usa {"azione":"continua"}. Per chiedere aiuto usa {"azione":"ch
                 precedente = vista
                 esito, vista = await self._usa(vista,i,value)
                 if vista:
-                    conclusione = await self._verifica(goal,precedente,vista,esito)
+                    conclusione = await self._verifica(goal,precedente,vista,esito,iniziale)
                     if conclusione:
                         return conclusione
             else:

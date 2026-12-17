@@ -25,6 +25,41 @@ class Turni(unittest.IsolatedAsyncioTestCase):
         await self.hear.dialogo.task
         self.execute.assert_awaited_once_with('mostra il calendario')
 
+    async def test_cambio_a_meta_frase(self):
+        for vecchia in ('Apri le impostazioni', 'in questa finestra vai a sette punti'):
+            await self.hear.evento('interrompi')
+            await self.hear.evento('parziale',vecchia+' anzi')
+            await self.hear.evento('parziale',vecchia+' anzi no')
+            nuova='in questa finestra vai a ventidue punti'
+            await self.hear.evento('frase',vecchia+', anzi no, '+nuova)
+            await self.hear.dialogo.task
+            self.execute.assert_awaited_once_with(nuova)
+            self.assertNotIn(vecchia,self.model.call.await_args.args[1])
+            self.execute.reset_mock()
+
+    async def test_revoca_nella_frase(self):
+        for frase in ('mostrami il calendario anzi no','apri il browser, non farlo',
+                      'apri il browser anzi non aprire niente', 'mostrami i file anzi',
+                      'scrivi apri questo anzi apri il browser',
+                      'no anzi apri blocco note anzi no',
+                      'apri il browser anzi sette', 'cosa significa «anzi apri il browser»'):
+            await self.hear.evento('interrompi')
+            await self.hear.evento('frase',frase)
+            self.assertIsNone(self.hear.dialogo.task,frase)
+        self.model.call.assert_not_called()
+        self.execute.assert_not_called()
+
+    async def test_non_riattivare_dopo_ipotesi_di_revoca(self):
+        await self.hear.evento('interrompi')
+        await self.hear.evento('parziale','apri le impostazioni anzi no')
+        await self.hear.evento('frase','apri le impostazioni')
+        self.assertIsNone(self.hear.dialogo.task)
+        self.execute.assert_not_called()
+        await self.hear.evento('interrompi')
+        await self.hear.evento('frase','anzi una pagina')
+        await self.hear.dialogo.task
+        self.execute.assert_awaited_once_with('anzi una pagina')
+
     async def test_freno(self):
         for frase in ('no','anzi no','non farlo','aspetta invece non salvare','a nulla'):
             await self.hear.evento('interrompi')
@@ -75,6 +110,43 @@ class Turni(unittest.IsolatedAsyncioTestCase):
                 if self.moves.task:await self.moves.task
             if stop:await self.hear.evento('parziale','scorri giù e poi anzi no')
         return calls
+
+    async def test_scroll_breve_una_volta_senza_modello(self):
+        self.moves.wheel_enabled=lambda:True
+        self.moves.drive=True
+        calls=[]
+        async def bridge(op,only,**params):
+            if op=='list':return dict(windows=[dict(app='Laboratorio',key='test',title='Esempio',focus=True)])
+            if op=='scan':return dict(items=[dict(name='Elenco',kind=k,id=k,x=55,y=56,width=60,height=85) for k in ('su','giù')])
+            calls.append((op,params['id']))
+            return dict(ok=True)
+        with patch('sessione_visiva.helper',bridge),patch('agente_pc._ultimo_input',return_value=9):
+            for frase in ('Scorri in basso','Jarvis, scorri un po’ più su','Pagina giù','Scorri in alto con la tastiera'):
+                await self.hear.evento('interrompi')
+                await self.hear.evento('frase',frase)
+                await self.moves.task
+        self.assertEqual(calls,[('drive','giù'),('drive','su'),('pagina','giù'),('pagina','su')])
+        self.execute.assert_not_called()
+        self.model.call.assert_not_called()
+
+    async def test_scroll_breve_revoca_e_negazione(self):
+        self.moves.drive=True
+        self.assertFalse(self.moves.breve('scorri in basso'))
+        self.moves.wheel_enabled=lambda:True
+        for testo in ('non scorrere in basso','scorri in basso e poi scrivi','pagina giù anzi no','scrivi pagina giù'):
+            self.assertFalse(self.moves.breve(testo))
+        started=A.Event()
+        async def bridge(op,*a,**kw):
+            self.assertEqual(op,'list')
+            started.set()
+            await A.sleep(10)
+        with patch('sessione_visiva.helper',bridge),patch('agente_pc._ultimo_input',return_value=7):
+            self.assertTrue(self.moves.breve('scorri in basso'))
+            task=self.moves.task
+            await A.wait_for(started.wait(),1)
+            await self.hear.evento('interrompi')
+            await A.gather(task,return_exceptions=True)
+            self.assertIsNone(self.moves.sent)
 
     async def test_rotella_unica(self):
         self.assertEqual(await self.scorrimento(),[('drive',dict(win='test',id='A',since=9,text=''))])

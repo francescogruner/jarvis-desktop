@@ -157,6 +157,28 @@ class Anticipo:
     def verso(match):
         return 'su' if match['verso'].casefold() in ('su','alto') else 'giù'
 
+    _BREVE=re.compile(
+        r'(?:(?:ehi )?(?:jarvis|giarvis|jervis) )?(?:per favore )?'
+        r'(?:(?:scorri|scrolla)(?: la pagina)?(?: un po)?(?: più)?|(?P<pag>pagina)) '
+        r'(?:verso (?:il |l )?|in )?(?P<verso>giù|giu|basso|su|alto)'
+        r'(?P<tasti> con la tastiera)?(?: per favore)?')
+
+    def breve(self,text):
+        # Solo sull'enunciato definitivo. Non innescare il pianificatore una
+        # seconda volta se il dispositivo non ha restituito un esito certo.
+        match=self._BREVE.fullmatch(canon(text))
+        if not match or self.sent or not self.drive or not self.wheel_enabled():return False
+        rev=self.rev
+        async def singolo():
+            await self.scorri(match,rev)
+            if self.rev!=rev:return
+            if self.sent is None:
+                await self.emit('anticipo','Seleziona una sola area scorrevole e riprova.')
+            elif not self.sent[2]:
+                await self.emit('anticipo','Non ho potuto verificare lo scorrimento. Controlla la pagina.')
+        self.task=A.create_task(singolo())
+        return True
+
     async def scorri(self,match,rev):
         from agente_pc import _filtra,_finestra_utilizzabile,_ultimo_input,_posizione
         from navigazione_visiva import _RISCHIO
@@ -177,7 +199,7 @@ class Anticipo:
             if [x['key'] for x in current if x.get('focus')]!=[w['key']]:return
             if (self.sent or self.rev!=rev or not self.drive or not self.wheel_enabled()
                     or _ultimo_input()!=tick):return
-            keyboard=bool(match['tasti'])
+            keyboard=bool(match['tasti'] or match.groupdict().get('pag'))
             self.sent=(direction,keyboard,False)
             self.done=w['key']
             result=await helper('pagina' if keyboard else 'drive',self.only,win=w['key'],id=targets[0]['id'],since=tick,text='')

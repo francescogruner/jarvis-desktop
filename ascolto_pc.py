@@ -13,13 +13,45 @@ _RETTIFICA=re.compile(
     r'(?i)^'+_VOCATIVO+r'(?:aspetta(?: un (?:attimo|momento))?|fermati|stop|no)'
     r'[, .!]+(?:(?:anzi|invece|piuttosto)[, ]+)(.{3,380})$')
 
+# Il riconoscitore locale di solito non produce punteggiatura.
+_CAMBIO=re.compile(r'(?i)\b(?:anzi|(?:no|aspetta|fermati)[, .!]+invece)\b')
+_CODA_STOP=re.compile(
+    r'(?i)(?:^|[\s,;.!])(?:anzi[, ]+no|(?:no[, ]+)?(?:fermati|annulla tutto|lascia stare|non farlo|aspetta un attimo))'
+    r'(?:,? per favore)?[.?! ]*$')
+_FRASE_NUOVA=re.compile(
+    r'(?i)^(?:in questa finestra|nella finestra (?:attiva|in primo piano)|'
+    r'(?:apri|chiudi|mostra|porta|vai|cerca|leggi|spiega|racconta|dimmi|descrivi|scorri|seleziona|premi|clicca|'
+    r'controlla|trova|prepara|crea|fai|fammi|cambia|aumenta|riduci|metti|passa|torna|guarda|scrivi|avvia|'
+    r'cosa|come|quanto|dove)(?:mi)?)\s+\S')
+_CITAZIONE=re.compile(
+    r'(?i)["«»“”]|\b(?:scrivi|digita|detta|trascrivi|copia|incolla|ripeti|traduci|citazione|esempio|'
+    r'frase|testo|messaggio|email|lettera|significa|ipotizza|immagina|se dicessi|non|mai)\b')
+
+
+def revisione_interna(frase):
+    """None mantiene l'originale. Una stringa vuota annulla senza inviare testo."""
+    s=frase.strip()
+    if _CODA_STOP.search(s):return ''
+    marcatori=list(_CAMBIO.finditer(s))
+    if not marcatori:return None
+    m=marcatori[-1]
+    prima=s[:m.start()].strip(' \t,;.!?')
+    if not prima:return None  # «anzi, una pagina» è un seguito di turno.
+    if _CITAZIONE.search(prima) or len(marcatori)>1:return ''
+    prima=re.sub(r'(?i)^'+_VOCATIVO, '', prima).strip()
+    if not (_FRASE_NUOVA.match(prima) or STOP.fullmatch(prima)):
+        return ''
+    nuova=re.sub(r'(?i)^no(?:[,.! ]+|$)','',s[m.end():].lstrip(' \t,;.!?')).strip()
+    if not _FRASE_NUOVA.match(nuova) or STOP.fullmatch(nuova):return ''
+    return nuova
+
 
 def rettifica(frase):
     """Una correzione esplicita apre un nuovo turno. Mai recuperare il comando scartato."""
     m=_RETTIFICA.fullmatch(frase.strip())
     if not m:return ''
     nuova=m[1].strip()
-    if STOP.fullmatch(nuova) or re.match(r'(?i)^(?:no|non|mai|annulla|basta|aspetta)\b',nuova):
+    if _CAMBIO.search(nuova) or _CODA_STOP.search(nuova) or STOP.fullmatch(nuova) or re.match(r'(?i)^(?:no|non|mai|annulla|basta|aspetta)\b',nuova):
         return ''
     return nuova
 
@@ -115,7 +147,9 @@ class Ascolto:
             self.interrompi()
             await self.emit('resetDialogo','Ti ascolto.')
         elif k=='parziale':
-            if STOP.fullmatch(msg.strip()):
+            cambio=_CAMBIO.search(msg.strip())
+            if STOP.fullmatch(msg.strip()) or _CODA_STOP.search(msg) or (cambio and cambio.start()>0):
+                if self.fermato:return await self.emit(k,msg)
                 self.fermato=True
                 self.interrompi()
                 self.cut()
@@ -131,7 +165,12 @@ class Ascolto:
                     self.cut()
                     return await self.emit('resetDialogo','Controlla lo scorrimento. Non ripeto il gesto.')
             correzione=rettifica(msg)
-            arresto=STOP.fullmatch(msg.strip()) is not None
+            interna=revisione_interna(msg) if not correzione else None
+            if interna:correzione=interna
+            arresto=interna=='' or STOP.fullmatch(msg.strip()) is not None
+            if correzione and self.movimenti and self.movimenti.sent:
+                self.fermato=True
+                correzione=''
             if correzione:
                 self.fermato=False
                 self.solo_ascolto=False
@@ -147,6 +186,8 @@ class Ascolto:
             self.interrompi()
             if not msg.strip() or len(msg)>430:return
             await self.emit('finale',msg)
+            if (self.movimenti and not self.nativo and self.on and not correzione
+                    and self.movimenti.breve(msg)):return
             await self.emit('dialogoAttesa','Interpreto la frase sul PC…')
             esegui=self._azione_nativa if self.nativo else self.esegui
             self.dialogo.start(msg,self.modello,esegui,solo_intento=self.nativo)
