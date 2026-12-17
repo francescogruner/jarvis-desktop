@@ -31,7 +31,7 @@
   <label><input type="checkbox" id="images"> Posso inviare anche fotogrammi dello schermo condiviso durante il lavoro.</label>
  </div>
  <label><input type="checkbox" id="drive"> Usa mouse e tastiera reali</label>
-  <p class="note">Testo e scorrimento richiedono il tuo OK. Puoi controllare il punto prima di un clic su un oggetto disegnato.</p>
+  <p class="note">La digitazione richiede il tuo OK. Puoi controllare il punto prima di un clic su un oggetto disegnato.</p>
   <label><input type="checkbox" id="rapido" checked aria-describedby="limitiRapido"> Clic rapido con OCR locale</label>
   <p class="note" id="limitiRapido">Con mouse reale e Schermo intero, nei lettori compatibili Jarvis può fare un clic senza conferma su pagina precedente o successiva, zoom e riproduzione o pausa. Servono un comando esplicito, un’etichetta leggibile e una barra stabile. Per icone sole, casi dubbi o OpenAI resta la conferma.</p>
  <label><input type="checkbox" id="voice"> <span id="voiceLabel">Usa la voce italiana offline</span></label>
@@ -40,7 +40,7 @@
  <select id="native"><option value="server">Server vocale locale</option><option value="haru">Haru 4B · GPU del PC</option></select></label>
  <p class="note" id="duplexNote" hidden>Haru richiede pesi e ambiente CUDA separati. Italiano sperimentale. Puoi già interrompere la voce italiana standard.</p>
  <label><input type="checkbox" id="early" disabled> Anticipa i movimenti mentre parlo</label>
-  <small>Può mostrare una finestra e puntare un controllo. Il modello locale può interpretare la frase parziale. Il clic rapido parte solo a frase finita.</small>
+  <small>Può mostrare una finestra e puntare un controllo. Il modello locale può interpretare la frase parziale. Il clic rapido parte solo a frase finita. In locale, con movimenti anticipati, mouse e clic rapido attivi, condividendo Schermo intero puoi dire «Scorri in basso e poi…». Jarvis può girare la rotellina una volta mentre parli se trova una sola area scorrevole in primo piano. Con «Scorri in basso con la tastiera e poi…» usa PagGiù sul testo in sola lettura già attivo.</small>
  <p class="note">Dopo due riconoscimenti coerenti Jarvis può portare avanti una finestra. Con il mouse reale può anche cercare il pulsante nella finestra attiva e raggiungerlo prima del tuo OK. Per i gesti ordinari serve la tua conferma.</p>
  <button id="start" disabled>Avvia sessione <span aria-hidden="true">→</span></button>
 </section>

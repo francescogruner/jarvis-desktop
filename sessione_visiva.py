@@ -32,6 +32,12 @@ class Occhi:
             self.frames.append((t,jpeg))
         return True
 
+    def fresco(self):
+        return bool(self.active and self.frames and 0<=self.now()-self.frames[-1][0]<=2.5)
+
+    def fresco(self):
+        return bool(self.active and self.frames and 0<=self.now()-self.frames[-1][0]<=2.5)
+
     async def decide(self,m,prompt,limit):
         if not self.active or not self.frames or not hasattr(m,'visual'):
             return None
@@ -48,7 +54,7 @@ class Occhi:
             result=await m.sequenza(prefix+prompt,limit,recent[-2:])
         else:
             result=await m.visual(prefix+prompt,limit,recent[-1])
-        if gen!=self.generation or not self.active:raise A.CancelledError
+        if gen!=self.generation or not self.fresco():raise A.CancelledError
         return result
 
 class Piano:
@@ -80,6 +86,27 @@ class Piano:
         if gen!=self.gen:raise A.CancelledError
         return msg
 
+    def diretta_locale(self):
+        if self.cloud or (self.alt is not None and not self.images) or not self.occhi.fresco():
+            return None
+        return self.gen,self.occhi.generation
+
+    async def descrivi(self,domanda,sessione):
+        if sessione is None or sessione!=self.diretta_locale():raise A.CancelledError
+        prompt=('Rispondi alla domanda sullo schermo in italiano in una o due frasi. '
+                'Se ci sono due immagini confrontale e dai precedenza alla più recente. '
+                'Non suggerire né effettuare azioni. Non ripetere dati privati, credenziali, codici o indirizzi. '
+                'Se un particolare è illeggibile dillo. Restituisci solo {"risposta":"..."}. Domanda: '+
+                json.dumps(domanda[:430],ensure_ascii=False))
+        raw=await self.visual(prompt,180)
+        if sessione!=self.diretta_locale():raise A.CancelledError
+        result=json.loads(raw or '{}')
+        if not isinstance(result,dict) or set(result)!={'risposta'} or not isinstance(result['risposta'],str):
+            raise ValueError('Risposta visiva non valida')
+        frase=' '.join(result['risposta'].split())
+        if not frase or len(frase)>680:raise ValueError('Risposta visiva non valida')
+        return frase
+
     async def visual(self,prompt,limit):
         if self.alt is not None and not self.images:return None
         gen=self.gen
@@ -88,7 +115,8 @@ class Piano:
         return result
 
 class Anticipo:
-    """Su parlato incompleto sono ammessi solo focus e puntamento, mai clic o testo."""
+    """Focus, puntamento e, se abilitata, una navigazione verificata. Mai clic o testo."""
+    WHEEL=re.compile(r'scorri (?:la pagina )?(?:verso (?:il )?|in )?(?P<verso>giù|giu|basso|su|alto)(?P<tasti> con la tastiera)? e poi(?: |$)',re.I)
     OFF=re.compile(r'\b(?:stop|ferma|fermati|basta|annulla|interrompi|anzi|aspetta|invece|no|non|pausa|lascia stare)\b')
     FOCUS=re.compile(r'(?:apri|aprire|mostra|mostrare|vai a|passa a|porta davanti|porta in primo piano) (?:la finestra di )?(.{2,110})')
     POINTER=re.compile(r'(?:(?:premi|premere|clicca|cliccare|tocca|seleziona|selezionare)(?: su)?|(?:sposta|porta) il (?:mouse|puntatore) su) (?:il |la |sul |sulla )?(?:pulsante |bottone |voce )?(.{2,110})')
@@ -98,6 +126,8 @@ class Anticipo:
         self.only=only
         self.drive=False
         self.model=None
+        self.wheel_enabled=lambda:False
+        self.sent=None
         self.rev=0
         self.task=None
         self.reset()
@@ -111,15 +141,66 @@ class Anticipo:
         if self.task and not self.task.done():self.task.cancel()
         self.task=None
 
+    def nuova_frase(self):
+        self.sent=None
+        self.reset()
+
+    def restante(self,text):
+        # Non consegnare mai di nuovo al modello un gesto già partito, anche
+        # quando la rotellina ha cambiato la vista ma il riscontro è scaduto.
+        sent,self.sent=self.sent,None
+        if not sent:return text
+        direction,keyboard,verified=sent
+        match=self.WHEEL.match(text.strip())
+        if not verified or not match or self.OFF.search(canon(text)):return None
+        if self.verso(match)!=direction or bool(match['tasti'])!=keyboard:return None
+        return text.strip()[match.end():].strip() or None
+
+    @staticmethod
+    def verso(match):
+        return 'su' if match['verso'].casefold() in ('su','alto') else 'giù'
+
+    async def scorri(self,match,rev):
+        from agente_pc import _filtra,_finestra_utilizzabile,_ultimo_input,_posizione
+        from navigazione_visiva import _RISCHIO
+        try:
+            if self.sent or not self.drive or not self.wheel_enabled() or self.rev!=rev:return
+            tick=_ultimo_input()
+            if tick is None:return
+            rows=(await helper('list',self.only))['windows']
+            active=[w for w in rows if w.get('focus')]
+            if len(active)!=1 or not _finestra_utilizzabile(active[0]):return
+            w=active[0]
+            if not catalogo.consentita(w['title']) or _RISCHIO.search(w['title']):return
+            direction=self.verso(match)
+            items=(await helper('scan',self.only,win=w['key']))['items']
+            targets=[x for x in _filtra(items) if x['kind']==direction and _posizione(x)]
+            if len(targets)!=1:return
+            current=(await helper('list',self.only))['windows']
+            if [x['key'] for x in current if x.get('focus')]!=[w['key']]:return
+            if (self.sent or self.rev!=rev or not self.drive or not self.wheel_enabled()
+                    or _ultimo_input()!=tick):return
+            keyboard=bool(match['tasti'])
+            self.sent=(direction,keyboard,False)
+            self.done=w['key']
+            result=await helper('pagina' if keyboard else 'drive',self.only,win=w['key'],id=targets[0]['id'],since=tick,text='')
+            if self.rev==rev and result.get('ok') is True:
+                self.sent=(direction,keyboard,True)
+                await self.emit('anticipo','Ho scorso la pagina. Ti ascolto.')
+        except (Exception,A.CancelledError):
+            return
+
     def part(self,text):
         s=canon(text)
         if not s or len(s)>430 or self.OFF.search(s):
             self.reset()
             return
-        s=re.sub(r'^(?:(?:jarvis|giarvis|jervis|computer|pc|windows) )?(?:per favore )?(?:(?:mi )?(?:puoi|potresti|riesci a) )?', '', s)
+        if not s.startswith('scorri '):
+            s=re.sub(r'^(?:(?:jarvis|giarvis|jervis|computer|pc|windows) )?(?:per favore )?(?:(?:mi )?(?:puoi|potresti|riesci a) )?', '', s)
+            if s.startswith('scorri '):return
         # Un movimento già inviato non si ripete quando il riconoscitore
         # rivede una parola successiva. Stop resta prioritario anche in volo.
-        if self.done:return
+        if self.done or self.sent:return
         if self.prev and not (s==self.prev or s.startswith(self.prev+' ')):
             self.reset()
         prev,self.prev=self.prev,s
@@ -132,6 +213,11 @@ class Anticipo:
         if not stable or stable==self.current:return
         self.current=stable
         if self.task and not self.task.done():return
+        wheel=self.WHEEL.match(stable)
+        if wheel and self.drive and self.wheel_enabled():
+            self.task=A.create_task(self.scorri(wheel,self.rev))
+            return
+        if stable.startswith('scorri '):return
         first=re.split(r' (?:e poi|poi|e)(?: |$)',stable,maxsplit=1)[0]
         if self.FOCUS.fullmatch(first) or (self.drive and self.POINTER.fullmatch(stable)) or (
                 self.model and not self.tried and len(words)>=4):

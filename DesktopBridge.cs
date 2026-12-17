@@ -226,7 +226,12 @@ class DesktopBridge {
    // piccolo gruppo all'inizio del tick e riverifica l'input prima di inviarlo.
    if(packets[0].type==1){
     int prev=Environment.TickCount;
-    for(int wait=0;wait<22&&Environment.TickCount==prev;wait++)System.Threading.Thread.Sleep(1);
+    // Sleep(1) può riprendere alla fine del tick successivo. Allinea
+    // solo i piccoli gruppi di tasti, senza accettare tick estranei.
+    var clock=Stopwatch.StartNew();
+    while(Environment.TickCount==prev&&clock.ElapsedMilliseconds<22)
+     System.Threading.Thread.SpinWait(640);
+    Require(Environment.TickCount!=prev);
     Guard(onTarget);
    }
    var tick=unchecked((uint)Environment.TickCount);
@@ -285,6 +290,29 @@ class DesktopBridge {
    }
   }
  }
+ // Solo PagSu/PagGiù, senza scorciatoie, nel testo in sola lettura
+ // che possiede già il focus. Nessun clic per cambiare destinazione.
+ static void ReadOnlyTarget(Window w,Item item){
+  var e=AutomationElement.FocusedElement;
+  Require(e!=null&&e.GetRuntimeId().SequenceEqual(item.el.GetRuntimeId()));
+  var c=e.Current;
+  Require(c.ProcessId==w.pid&&c.HasKeyboardFocus&&c.IsEnabled&&!c.IsOffscreen&&!c.IsPassword&&
+    (c.ControlType==ControlType.Document||c.ControlType==ControlType.Edit)&&!Protected(c.Name));
+  // WinForms può restituire l'handle decimale del controllo come ID tecnico.
+  // L'eccezione non si applica al nome visibile o ad altri identificativi.
+  Require(!Protected(c.AutomationId)||(c.NativeWindowHandle!=0&&
+   c.AutomationId==c.NativeWindowHandle.ToString(System.Globalization.CultureInfo.InvariantCulture)));
+  object pattern;
+  if(e.TryGetCurrentPattern(ValuePattern.Pattern,out pattern))
+   Require(((ValuePattern)pattern).Current.IsReadOnly);
+  else{
+   Require(e.TryGetCurrentPattern(TextPattern.Pattern,out pattern));
+   Require(true.Equals(((TextPattern)pattern).DocumentRange.GetAttributeValue(TextPattern.IsReadOnlyAttribute)));
+  }
+ }
+ static Input Page(bool up,bool release){
+  return new Input{type=1,value=new Payload{key=new Key{code=(ushort)(up?0x21:0x22),flags=release?3u:1u}}};
+ }
  static object Drive(Window w,Req req,List<Item> items){
   Require(req.since.HasValue&&!req.x.HasValue&&!req.y.HasValue&&!IsIconic(w.h)&&
     !protectedInput.IsMatch(w.title+" "+w.app));
@@ -298,6 +326,25 @@ class DesktopBridge {
   var gesture=new Gesture{window=w,req=req,target=new PhysicalPoint{x=box.x,y=box.y}};
   Require(GetCursorPos(out gesture.at));
   CheckInput(req);
+  if(req.op=="pagina"){
+   Require(Scroll(initial)&&GetForegroundWindow()==w.h);
+   gesture.foreground=w.h;
+   gesture.Guard(false);
+   ReadOnlyTarget(w,initial);
+   var pattern=(ScrollPattern)initial.pattern;
+   var pos=pattern.Current.VerticalScrollPercent;
+   bool backward=initial.kind=="su";
+   Require(pos>=0&&(backward?pos>0:pos<100));
+   VerifyHit(w,initial,gesture.target);
+   ReadOnlyTarget(w,initial);
+   gesture.Send(false,Page(backward,false),Page(backward,true));
+   System.Threading.Thread.Sleep(110);
+   gesture.Guard(false);
+   ReadOnlyTarget(w,initial);
+   var moved=pattern.Current.VerticalScrollPercent;
+   Require(moved>=0&&(backward?moved<pos:moved>pos));
+   return new{ok=true};
+  }
   // Nessun clic per scoprire una finestra coperta. Se il punto è coperto
   // o occorre la rotellina, richiedi il normale passaggio in primo piano.
   if(!hover&&GetForegroundWindow()!=w.h&&(Scroll(initial)||GetAncestor(WindowFromPoint(gesture.target),2)!=w.h)){
@@ -501,7 +548,7 @@ class DesktopBridge {
   if(r.op=="snapshot"||r.op=="visual")return Visual(w0,r);
   if(r.op=="read")return VisibleText(w0,r);
   var items=Controls(w0);
-  if(r.op=="drive"||r.op=="hover")return Drive(w0,r,items);
+  if(r.op=="drive"||r.op=="hover"||r.op=="pagina")return Drive(w0,r,items);
   if(r.op=="point")return InspectPoint(w0,r,items);
   if(r.op=="scan"){
    var result=items.Select(i=>Geometry(i,w0)).Where(i=>i!=null).ToArray();

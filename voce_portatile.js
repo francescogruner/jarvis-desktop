@@ -146,7 +146,7 @@
       if (epoch !== this.epoch || !this.ready) return;
       if (this.talking || this.delegated) {
         this.down = rms < threshold * 0.68 ? this.down + 1 : 0;
-        if (this.delegated && rms > threshold && ++this.voiced === 15) this._pauseLocal();
+        if (this.delegated && rms > threshold && ++this.voiced === 11) this._pauseLocal();
         if (this.down >= (this.delegated ? 12 : 32)) {
           this._resumeLocal();
           this.talking = this.delegated = false;

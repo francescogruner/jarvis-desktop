@@ -63,6 +63,10 @@ class Session:
         self.history=Contesto()
         self.ascolto=Ascolto(self.emit,self.command,self.pause,self.partial)
         self.voice=self.ascolto.voice
+        self.ascolto.movimenti=self.early
+        self.ascolto.dialogo.schermo=self.plan
+        self.early.wheel_enabled=lambda: (self.early_enabled and self.local_voice and
+            self.rapido.consentito() and self.occhi.fresco())
         self.stop_part=False
         self.init=None
         self.work=None
