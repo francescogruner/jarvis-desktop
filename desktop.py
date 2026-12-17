@@ -9,6 +9,9 @@ def choose(lst,field,q):
  if not matches and len(canon(q))>=3:matches=[x for x in lst if canon(q) in canon(x[field])]
  return matches[0] if len(matches)==1 else None
 async def helper(operation,only=0,**params):
+ # Nome distinto per far fallire senza clic anche un ponte precedente.
+ if params.pop('independent',False) and operation in ('drive','visual'):
+  operation+='_independent'
  proc=await A.create_subprocess_exec(str(ROOT/'DesktopBridge.exe'),stdin=-1,stdout=-1,stderr=-1,creationflags=subprocess.CREATE_NO_WINDOW)
  try:
   result,_=await A.wait_for(proc.communicate(json.dumps(dict(op=operation,restrictPid=only,**params),ensure_ascii=False).encode()+b'\n'),6)

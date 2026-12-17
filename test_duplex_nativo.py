@@ -108,6 +108,18 @@ class TestInterruzione(unittest.IsolatedAsyncioTestCase):
         await self.session._audio('pcmLocale', '', b='AAAA')
         self.assertEqual(self.parlato(), [bytes(3)])
 
+    async def test_freno_vocale_anche_se_annulla_diventa_a_nulla(self):
+        await self.session.evento('interrompi')
+        await self.session.evento('frenoVoce')
+        await self.session._audio('pcmLocale', '', b='AAAA')
+        await self.session.evento('frase', 'a nulla')
+        await self.session._audio('pcmLocale', '', b='AAAA')
+        self.assertFalse(self.parlato())
+        self.pc.assert_not_called()
+        await self.session.evento('interrompi')
+        await self.session._audio('pcmLocale', '', b='AAAA')
+        self.assertTrue(self.parlato())
+
     async def test_stop_confermato_blocca_anche_una_risposta_tardiva(self):
         await self.session.evento('frase', 'Fermati.')
         await self.session._audio('pcmLocale', '', b='AAAA')
@@ -167,6 +179,57 @@ class TestRicampionamento(unittest.TestCase):
         self.assertTrue(all(frame.shape == (3200,) for frame in frames))
         result = np.concatenate(frames)
         np.testing.assert_allclose(result, expected[:len(result)], atol=1e-6, rtol=0)
+
+class TestGateway(unittest.IsolatedAsyncioTestCase):
+    async def gateway(self, rate):
+        import asyncio
+        import os
+        import base64
+        from unittest.mock import patch
+        from aiohttp import web
+        from duplex_locale import Duplex
+        seen=[]
+        async def handler(request):
+            ws=web.WebSocketResponse()
+            await ws.prepare(request)
+            msg=await ws.receive_json()
+            config=msg['session']
+            config['audio']['input']['format']['rate']=rate
+            await ws.send_json(dict(type='session.created'))
+            await ws.send_json(dict(type='session.updated',session=config))
+            if rate==16000:
+                for i in ('a','b'):
+                    await ws.send_json(dict(type='response.created',response={'id':i}))
+                    if i=='b':
+                        await ws.send_json(dict(type='response.done',response={'id':'a'}))
+                    for src in ('a','b'):
+                        await ws.send_json(dict(type='response.output_audio.delta',response_id=src,
+                                                delta=base64.b64encode((i+src).encode()).decode()))
+                    await ws.send_json(dict(type='input_audio_buffer.speech_started'))
+                    await ws.send_json(dict(type='response.output_audio.delta',response_id=i,delta='AAAA'))
+            await ws.close()
+            return ws
+        async def receive(k,msg,**args):
+            if k=='pcmLocale':seen.append(base64.b64decode(args['b']))
+            elif k!='duplexErrore':seen.append(k)
+        server=web.Application()
+        server.router.add_get('/v1/realtime',handler)
+        runner=web.AppRunner(server,access_log=None)
+        await runner.setup()
+        self.addAsyncCleanup(runner.cleanup)
+        await web.TCPSite(runner,'127.0.0.1',0).start()
+        port=runner.addresses[0][1]
+        with patch.dict(os.environ,JARVIS_DUPLEX_PROFILE='sophon',JARVIS_DUPLEX_URL=f'ws://127.0.0.1:{port}/v1/realtime'):
+            d=Duplex(receive)
+            d.start()
+            await asyncio.wait_for(d.task,3)
+        return seen
+
+    async def test_no_late_audio(self):
+        self.assertEqual(await self.gateway(16000),['duplexPronto',b'aa','tagliaAudio',b'bb','tagliaAudio'])
+
+    async def test_bad_rate_not_ready(self):
+        self.assertEqual(await self.gateway(24000),[])
 
 
 if __name__ == '__main__':

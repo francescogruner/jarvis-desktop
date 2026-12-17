@@ -121,6 +121,7 @@ function cut(){
 }
 function shutdown(msg="Sessione chiusa."){
   active=false;epoch++;clearTimeout(expires)
+  $("indipendente").checked=true
   silence();out?.close();out=null;endScreen();voice?.stop();voice=null;prevSpeaking=false
   if(channel?.readyState==="open")channel.send(JSON.stringify({type:"session.close"}))
   channel?.close();pc?.close();audio?.pause()
@@ -258,7 +259,7 @@ $("start").onclick=()=>{
   $("audio").textContent=$("voice").checked?"Avvio voce…":"Microfono spento"
   $("keyboard").textContent="Esc ferma la sessione in Jarvis."
   status("Preparo il modello…")
-  tx("start",{motoreC:usaC(),supporto:conSupporto(),mode:cloud()?"openai":"locale",model:$("model").value,consent:$("consent").checked,images:$("images").checked,voice:$("voice").checked,early:$("early").checked,drive:$("drive").checked,duplex:$("duplex").checked,haru:$("duplex").checked&&$("native").value==="haru"})
+  tx("start",{motoreC:usaC(),supporto:conSupporto(),mode:cloud()?"openai":"locale",model:$("model").value,consent:$("consent").checked,images:$("images").checked,voice:$("voice").checked,early:$("early").checked,drive:$("drive").checked,indipendente:$("indipendente").checked,duplex:$("duplex").checked,haru:$("duplex").checked&&$("native").value==="haru"})
 }
 $("stop").onclick=()=>shutdown()
 $("cut").onclick=$("cancel").onclick=cut
@@ -293,7 +294,7 @@ socket.onmessage=({data})=>{
   if(k==="ready"){
     if($("work").hidden)return
     active=true
-    $("badge").textContent=(cloud()?"OpenAI · ":"Locale · ")+msg+($("drive").checked?" · Mouse":"")
+    $("badge").textContent=(cloud()?"OpenAI · ":"Locale · ")+msg+($("drive").checked?($("indipendente").checked?" · Puntatore Jarvis":" · Mouse"):"")
     statoRapido();status(usaC()?"Il modello C si carica alla prima richiesta. Controlla se il testo è in modalità solo conversazione.":"Scrivi un obiettivo. Condividi il monitor per usare la navigazione rapida in locale.")
     if(cloud()&&$("voice").checked)live(epoch).catch(()=>shutdown("Avvio voce non riuscito."))
     $("goal").focus();return
@@ -319,6 +320,7 @@ socket.onmessage=({data})=>{
   }
   if(k==="fineDialogo"){status(msg,"Jarvis");return}
   if(k==="finale"){
+    voice?.endTurn()
     $("turn").hidden=false;$("request").textContent=msg;$("partial").textContent="";return
   }
   if(k==="resetDialogo"){voice?.quiet();out?.clear();hideApproval();$("partial").textContent="";status(msg);return}

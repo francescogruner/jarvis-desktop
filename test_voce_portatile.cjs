@@ -232,19 +232,38 @@ test("Errore di sintesi, stop prima della ripartenza e frammenti lunghi",()=>{
   assert.equal(calls.spoken.length,2);
 });
 
+test("Risposta immediata dopo Smart Turn e finale arrivato durante una nuova frase",async()=>{
+  const {v,calls,audio,tick}=make({semantic:true});
+  await v.start();
+  audio(.15,24);
+  audio(0,19);
+  v.endTurn();
+  assert.equal(v.enqueue("Quattro."),true);
+  tick(100);
+  assert.equal(calls.spoken[0].text,"Quattro.");
+  v.quiet();
+  audio(0,40);
+  audio(.15,22);
+  audio(0,17);
+  audio(.15,4);
+  v.endTurn();
+  assert.equal(v.enqueue("Risposta superata."),false);
+  v.stop();
+});
+
 test("Pausa reversibile prima del primo parziale e ripresa sugli assensi",async()=>{
   const {v,calls,audio,tick}=make({semantic:true});
   await v.start();
   v.enqueue("La risposta prosegue.");
   v.enqueue("Ancora una frase.");
-  audio(.15,10);
+  audio(.15,6);
   audio(0,20);
   assert.equal(calls.pauses,0);
-  audio(.15,15);
+  audio(.15,7);
   assert.equal(calls.pauses,1);
   assert.equal(calls.cancel,0);
   assert.equal(v.speaking,true);
-  audio(0,12);
+  audio(0,18);
   assert.equal(calls.resumes,1);
   calls.spoken[0].onend();
   tick();

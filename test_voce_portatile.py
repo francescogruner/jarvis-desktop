@@ -126,6 +126,54 @@ class TestVoce(unittest.IsolatedAsyncioTestCase):
         await self.v.feed(OFF * 32)
         self.assertEqual(self.events, [("interrompi", "Ti ascolto."), ("frase", "fermati")])
 
+    async def test_brake_has_no_authority_and_only_while_speaking(self):
+        brake = Fake()
+        brake.PartialResult = lambda: '{"partial":"fermati"}'
+        self.fake.PartialResult = lambda: '{"partial":""}'
+        self.fake.FinalResult = lambda: '{"text":"fermati"}'
+        self.v.speaking(True)
+        with patch("voce_portatile._brake", return_value=brake):
+            await self.v.feed(ON * 18)
+            self.assertEqual(self.events, [])
+            await self.v.feed(ON * 18)
+            self.assertEqual([k for k, _ in self.events], ["interrompi", "frenoVoce"])
+            self.assertEqual(self.events[-1][1], "")
+            await self.v.feed(OFF * 32)
+            self.assertEqual(self.events[-1], ("frase", "fermati"))
+            await self.v.feed(ON * 35 + OFF * 32)
+            self.assertEqual(sum(k == "frenoVoce" for k, _ in self.events), 1)
+
+    async def test_provisional_yes_does_not_cancel(self):
+        self.v.speaking(True)
+        self.fake.PartialResult = lambda: '{"partial":"sì va"}'
+        self.fake.FinalResult = lambda: '{"text":"sì va bene"}'
+        await self.v.feed(ON * 30 + OFF * 32)
+        self.assertEqual(self.events, [])
+
+    async def test_smart_question_vs_action(self):
+        frames = []
+        self.v._stream.smart = lambda b: frames.append(len(b)) or .95
+        self.fake.PartialResult = lambda: '{"partial":"come funziona"}'
+        await self.v.feed(ON * 25 + OFF * 19)
+        self.assertEqual(self.events[-1][0], "frase")
+        self.assertEqual(frames, [39 * 640])
+        self.assertFalse(self.v._stream.audio)
+        self.fake.PartialResult = lambda: '{"partial":"apri calendario"}'
+        await self.v.feed(ON * 25 + OFF * 19)
+        self.assertEqual(self.events[-1][0], "parziale")
+        await self.v.feed(OFF * 13)
+        self.assertEqual(self.events[-1][0], "frase")
+
+    async def test_dangling_phrase_and_recovery(self):
+        self.v._stream.smart = lambda b: .96
+        self.fake.PartialResult = lambda: '{"partial":"come apri il"}'
+        await self.v.feed(ON * 24 + OFF * 40)
+        self.assertNotIn("frase", [k for k, _ in self.events])
+        self.v._stream.smart = lambda b: 1/0
+        await self.v.feed(ON * 20 + OFF * 32)
+        self.assertEqual(self.events[-1][0], "frase")
+        self.assertIsNone(self.v._stream.smart)
+
     async def test_short_noise_and_delayed_asr(self):
         self.v.speaking(True)
         self.fake.PartialResult = lambda: '{"partial":""}'

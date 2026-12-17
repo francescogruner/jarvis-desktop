@@ -67,7 +67,37 @@ _ARRESTI = frozenset({
 
 def _assenso(text, partial=False):
     clean = text.casefold().replace("’", "'").strip(" .,!?")
-    return clean in _ASSENSI or (partial and clean in {"va", "d", "d'", "e", "è", "ho"})
+    return clean in _ASSENSI or (partial and clean in {"va", "d", "d'", "e", "è", "ho", "sì va", "si va", "ah sì va"})
+
+
+def _smart_turn(model):
+    # Il file è facoltativo e verificato da turni.runtime prima dell'uso.
+    if type(model).__module__ != "vosk" or os.getenv("JARVIS_SMART_TURN") == "0":
+        return None
+    try:
+        import turni
+        turni.runtime()
+        return turni.score
+    except Exception:
+        return None
+
+
+def _brake(model):
+    # Vocabolario di contrasto: una grammatica di soli stop tende a sentire
+    # «basta» anche in «va bene». Non usare mai questo decoder per eseguire.
+    if type(model).__module__ != "vosk" or os.getenv("JARVIS_FRENO") == "0":
+        return None
+    try:
+        import vosk
+        parole = sorted(_ARRESTI | _ASSENSI | {
+            "voglio", "adesso", "dai", "senti", "come", "che", "mostra", "apri",
+            "anzi no", "mostrami", "continua", "vediamo", "dimmi", "e", "allora",
+            "buongiorno", "ciao", "grazie", "cosa", "come mai", "dove", "quando",
+            "vorrei", "puoi", "per favore", "mi dici", "sai", "ottimo", "[unk]",
+        })
+        return vosk.KaldiRecognizer(model, _RATE, json.dumps(parole, ensure_ascii=False))
+    except Exception:
+        return None
 
 
 class _Stream:
@@ -75,6 +105,8 @@ class _Stream:
 
     def __init__(self):
         self.model, self.rec = _load()
+        self.smart = _smart_turn(self.model)
+        self.audio = deque(maxlen=400)
         self.pending = b""
         self.pre = deque(maxlen=20)  # 400 ms prima della soglia, anche durante il TTS.
         self.noise = 0.002
@@ -85,13 +117,54 @@ class _Stream:
         self.active = self.guarded = self.interrupted = False
         self.high = self.low = self.age = self.voiced = 0
         self.pieces = []
-        self.last = ""
+        self.last = self.candidate = ""
         self.pre.clear()
+        self.audio.clear()
+        self.end = 32
+        self.brake = None
 
     def _interrupt(self, events):
         if not self.interrupted:
             self.interrupted = True
             events.append(("interrompi", "Ti ascolto."))
+
+    def _early_stop(self, block):
+        if not self.brake or self.interrupted or not self.guarded or self.age > 65:
+            return False
+        try:
+            if self.brake.AcceptWaveform(block):
+                self.candidate = ""
+                self.brake.Result()
+                return False
+            if self.age % 4:
+                return False
+            word = _text(self.brake.PartialResult(), "partial").casefold()
+            stable = word == self.candidate
+            self.candidate = word
+            return (stable and self.age >= 21 and self.voiced >= 9 and word in
+                    {"fermati", "aspetta", "interrompi", "annulla", "stop", "basta"})
+        except Exception:
+            self.brake = None
+            return False
+
+    def _silence(self):
+        # Un solo passaggio ONNX per pausa. Risposte alle domande più rapide,
+        # più tempo per terminare frasi sospese. Un punteggio non autorizza gesti.
+        if self.smart and self.low == 14 and self.voiced >= 14:
+            try:
+                score = self.smart(b"".join(self.audio))
+                words = self.last.casefold().split()
+                if score < 0.30 or (words and words[-1] in {
+                    "e", "poi", "anzi", "però", "ma", "invece", "il", "la", "di", "con", "per",
+                }):
+                    self.end = 50
+                elif score >= 0.90 and words and words[0] in {
+                    "come", "perché", "quanto", "quante", "quanti", "dove", "quando", "chi", "quale",
+                }:
+                    self.end = 19
+            except Exception:
+                self.smart = None
+        return self.low >= self.end
 
     def advance(self, pcm, speaking):
         events = []
@@ -113,14 +186,22 @@ class _Stream:
                     continue
                 self.active = True
                 self.guarded = guarded
+                if guarded:
+                    self.brake = _brake(self.model)
                 self.voiced = self.high - 1
                 if not guarded:
                     self._interrupt(events)
                 block = b"".join(self.pre)
                 self.pre.clear()
+            if self.smart:
+                self.audio.extend(block[i:i + _FRAME] for i in range(0, len(block), _FRAME))
             self.age += 1
+            if self._early_stop(block):
+                self._interrupt(events)
+                events.append(("frenoVoce", ""))
             if rms > threshold * 0.68:
                 self.low = 0
+                self.end = 32
                 self.voiced += 1
             else:
                 self.low += 1
@@ -128,13 +209,14 @@ class _Stream:
                 part = _text(self.rec.Result(), "text")
                 if part:
                     self.pieces.append(part)
-            if self.age >= 1500 and self.low < 32:
+            finished = self._silence()
+            if self.age >= 1500 and not finished:
                 # Non trattare un comando troncato come un'autorizzazione.
                 self.rec.Reset()
                 self.reset()
                 events.append(("erroreVoce", "Frase troppo lunga. Riprova con una richiesta più breve."))
                 continue
-            if self.low >= 32:
+            if finished:
                 tail = _text(self.rec.FinalResult(), "text")
                 phrase = " ".join(self.pieces + [tail]).strip()
                 if self.voiced >= 4 and phrase and not (self.guarded and _assenso(phrase)):

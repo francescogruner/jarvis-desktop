@@ -130,6 +130,8 @@ class Session:
             provider=MotoreC(self.emit,provider)
         self.cloud_voice=cloud and d.get('voice') is True
         self.early.drive=self.agent.drive=d.get('drive') is True
+        self.early.indipendente=self.agent.indipendente=self.agent.drive and d.get('indipendente') is True
+        self.early.preview=self.pointer.preview
         self.early_enabled=d.get('early') is True and d.get('voice') is True
         self.early.model=None if cloud else provider
         immagini=(d.get('images') is True if cloud else not motore or supporto)

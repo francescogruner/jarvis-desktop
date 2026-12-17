@@ -13,6 +13,19 @@ using System.Security.Cryptography;
 class DesktopBridge {
  [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr hwnd);
  [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+ [DllImport("user32.dll")] static extern bool IsChild(IntPtr parent,IntPtr child);
+ static IntPtr ActiveRoot(){
+  // InvokePattern su WinForms può lasciare in primo piano un HWND figlio.
+  // Solo GA_ROOT nello stesso processo. Non risalire al proprietario di
+  // dialoghi, popup o finestre di un altro processo.
+  var h=GetForegroundWindow();
+  var root=GetAncestor(h,2);
+  if(h==root||h==IntPtr.Zero)return h;
+  uint a,b;
+  if(root!=IntPtr.Zero&&IsChild(root,h)&&GetWindowThreadProcessId(h,out a)!=0&&
+     GetWindowThreadProcessId(root,out b)!=0&&a==b&&a!=0)return root;
+  return IntPtr.Zero;
+ }
  [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr hwnd);
  [DllImport("user32.dll")] static extern bool IsIconic(IntPtr hwnd);
  [DllImport("user32.dll")] static extern bool ShowWindowAsync(IntPtr hwnd,int cmd);
@@ -28,7 +41,7 @@ class DesktopBridge {
  static string Id(string x){using(var sha=SHA256.Create())return BitConverter.ToString(sha.ComputeHash(Encoding.UTF8.GetBytes(x))).Replace("-","");}
  static string Clean(string x){return Regex.Replace(x??"",@"[\p{C}\s]+"," ").Trim();}
  static string Title(IntPtr h){var b=new StringBuilder(500);GetWindowText(h,b,b.Capacity);return Clean(b.ToString());}
- public class Req {public string op{get;set;}public string win{get;set;} public string id{get;set;}public string text{get;set;}public int restrictPid{get;set;}public int? x{get;set;}public int? y{get;set;}public uint? since{get;set;}public string fingerprint{get;set;}}
+ public class Req {public bool independent;public string op{get;set;}public string win{get;set;} public string id{get;set;}public string text{get;set;}public int restrictPid{get;set;}public int? x{get;set;}public int? y{get;set;}public uint? since{get;set;}public string fingerprint{get;set;}}
  class Window {public IntPtr h;public uint pid;public string title,app,key,instance;}
  static Window Inspect(IntPtr h,int only) {
   uint pid;GetWindowThreadProcessId(h,out pid);
@@ -209,7 +222,7 @@ class DesktopBridge {
   public void Guard(bool onTarget){
    uint pid;
    PhysicalPoint p;
-   Require(foreground!=IntPtr.Zero&&GetForegroundWindow()==foreground&&
+   Require(foreground!=IntPtr.Zero&&ActiveRoot()==foreground&&
     GetWindowThreadProcessId(window.h,out pid)!=0&&pid==window.pid&&
     Title(window.h)==window.title&&!IsIconic(window.h)&&IsWindowVisible(window.h));
    Require(GetAncestor(WindowFromPoint(target),2)==window.h);
@@ -248,9 +261,38 @@ class DesktopBridge {
    req.since=tick;
    CheckInput(req);
   }
+  // Adattato da Opensky app/pointer.js (vedi THIRD_PARTY_NOTICES.md).
+  // Non confinare il cursore. Se la persona interviene ha sempre la precedenza.
+  PhysicalPoint home;
+  bool borrowed;
+  public void ReturnPointer(){
+   if(!borrowed)return;
+   borrowed=false;
+   try{
+    if(MonitorFromPoint(home,0)==IntPtr.Zero)return;
+    PhysicalPoint now;
+    var packet=Pointer(0xc001,Absolute(home.x,GetSystemMetrics(76),GetSystemMetrics(78)),
+                              Absolute(home.y,GetSystemMetrics(77),GetSystemMetrics(79)));
+    foreach(int key in held)if((GetAsyncKeyState(key)&0x8000)!=0)return;
+    if(!GetCursorPos(out now)||now.x!=target.x||now.y!=target.y)return;
+    CheckInput(req);
+    SendInput(1,new[]{packet},Marshal.SizeOf(typeof(Input)));
+   }catch(Exception){ /* Il gesto precedente non va mai ripetuto. */ }
+  }
   public void Move(){
    int left=GetSystemMetrics(76),top=GetSystemMetrics(77),width=GetSystemMetrics(78),height=GetSystemMetrics(79);
    var start=at;
+   if(req.independent){
+    if(start.x!=target.x||start.y!=target.y){
+     home=at;
+     borrowed=true;
+     Send(false,Pointer(0xc001,Absolute(target.x,left,width),Absolute(target.y,top,height)));
+     at=target;
+     System.Threading.Thread.Sleep(16);
+    }
+    Guard(true);
+    return;
+   }
    int count=Math.Min(30,10+(Math.Abs(target.x-at.x)+Math.Abs(target.y-at.y))/60);
    for(int i=1;i<=count;i++){
     double t=(double)i/count;
@@ -321,13 +363,13 @@ class DesktopBridge {
   Require(box!=null&&box.width>2&&box.height>2);
   Require(initial.kind=="scrivi"?SafeText(req.text):String.IsNullOrEmpty(req.text));
   bool hover=req.op=="hover";
-  if(hover)Require(GetForegroundWindow()==w.h&&!Scroll(initial)&&
+  if(hover)Require(ActiveRoot()==w.h&&!Scroll(initial)&&
    GetAncestor(WindowFromPoint(new PhysicalPoint{x=box.x,y=box.y}),2)==w.h);
   var gesture=new Gesture{window=w,req=req,target=new PhysicalPoint{x=box.x,y=box.y}};
   Require(GetCursorPos(out gesture.at));
   CheckInput(req);
   if(req.op=="pagina"){
-   Require(Scroll(initial)&&GetForegroundWindow()==w.h);
+   Require(Scroll(initial)&&ActiveRoot()==w.h);
    gesture.foreground=w.h;
    gesture.Guard(false);
    ReadOnlyTarget(w,initial);
@@ -347,14 +389,21 @@ class DesktopBridge {
   }
   // Nessun clic per scoprire una finestra coperta. Se il punto è coperto
   // o occorre la rotellina, richiedi il normale passaggio in primo piano.
-  if(!hover&&GetForegroundWindow()!=w.h&&(Scroll(initial)||GetAncestor(WindowFromPoint(gesture.target),2)!=w.h)){
+  if(!hover&&ActiveRoot()!=w.h&&(Scroll(initial)||GetAncestor(WindowFromPoint(gesture.target),2)!=w.h)){
    if(!SetForegroundWindow(w.h))return new{ok=false};
    System.Threading.Thread.Sleep(90);
-   Require(GetForegroundWindow()==w.h);
+   Require(ActiveRoot()==w.h);
   }
-  gesture.foreground=hover?w.h:GetForegroundWindow();
+  gesture.foreground=hover?w.h:ActiveRoot();
   gesture.Guard(false);
   VerifyHit(w,initial,gesture.target);
+  // Controllo accessibile. L'identità, l'area, il focus e l'input sono
+  // stati verificati come nel gesto fisico. Nessun secondo tentativo.
+  if(req.independent&&!Scroll(initial)){
+   gesture.Guard(false);
+   return Act(w,req,items,gesture);
+  }
+  try{
   gesture.Move();
   // Hover, focus o ridisegno possono aver cambiato il controllo dopo la proposta.
   Require(Inspect(w.h,req.restrictPid).key==req.win);
@@ -384,6 +433,7 @@ class DesktopBridge {
    }
   }
   return new{ok=true};
+  }finally{gesture.ReturnPointer();}
  }
  // Cattura solo il client della finestra autorizzata. Nessuna copia dal desktop.
  [DllImport("user32.dll")] static extern bool GetClientRect(IntPtr h,out Rect r);
@@ -398,7 +448,7 @@ class DesktopBridge {
  }
  static System.Drawing.Rectangle Client(Window w,Req req){
   CheckInput(req);
-  Require(GetForegroundWindow()==w.h&&!IsIconic(w.h)&&IsWindowEnabled(w.h)&&
+  Require(ActiveRoot()==w.h&&!IsIconic(w.h)&&IsWindowEnabled(w.h)&&
     Inspect(w.h,req.restrictPid).key==req.win&&!Protected(w.title)&&!Protected(w.app));
   uint affinity;
   Require(GetWindowDisplayAffinity(w.h,out affinity)&&affinity==0);
@@ -534,16 +584,19 @@ class DesktopBridge {
    return new{ok=true};
   }catch(FrameChanged){return new{ok=false,reason=moved?"hover":"frame"};}
   catch(Exception){return new{ok=false,reason=reason};}
+  finally{gesture.ReturnPointer();}
  }
  static object Run(Req r){
+  r.independent=r.op=="drive_independent"||r.op=="visual_independent";
+  if(r.independent)r.op=r.op.Substring(0,r.op.IndexOf('_'));
   var windows=Windows(r.restrictPid);
-  if(r.op=="list")return new {windows=windows.Select(w=>new{key=w.key,title=w.title,app=w.app,instance=w.instance,focus=w.h==GetForegroundWindow()}).ToArray()};
+  if(r.op=="list")return new {windows=windows.Select(w=>new{key=w.key,title=w.title,app=w.app,instance=w.instance,focus=w.h==ActiveRoot()}).ToArray()};
   var w0=windows.Single(w=>w.key==r.win);
   if(r.op=="focus"){
    CheckInput(r);
    if(IsIconic(w0.h))ShowWindowAsync(w0.h,9);
    SetForegroundWindow(w0.h);System.Threading.Thread.Sleep(85);
-   return new {ok=GetForegroundWindow()==w0.h};
+   return new {ok=ActiveRoot()==w0.h};
   }
   if(r.op=="snapshot"||r.op=="visual")return Visual(w0,r);
   if(r.op=="read")return VisibleText(w0,r);
@@ -556,14 +609,19 @@ class DesktopBridge {
    return new {items=result};
   }
   if(r.op!="act")throw new InvalidOperationException();
+  return Act(w0,r,items,null);
+ }
+ static object Act(Window w0,Req r,List<Item> items,Gesture guard){
   var x=items.Single(i=>i.id==r.id);
   if(Inspect(w0.h,r.restrictPid).key!=r.win||x.el.Current.IsOffscreen||!x.el.Current.IsEnabled||x.el.Current.IsPassword)throw new Exception();
+  if(guard!=null)guard.Guard(false);
   CheckInput(r);
   switch(x.kind){
    case "scrivi":
     if(String.IsNullOrWhiteSpace(r.text)||r.text.Length>350||Clean(r.text)!=r.text||sensitive.IsMatch(r.text)||Regex.IsMatch(r.text,@"\d{7}|^[=+@]|://|^sk-"))throw new Exception();
     var field=(ValuePattern)x.pattern;
     if(field.Current.Value!="")throw new Exception();
+    if(guard!=null)guard.Guard(false);
     field.SetValue(r.text);return new{ok=field.Current.Value==r.text};
    case "seleziona":((SelectionItemPattern)x.pattern).Select();break;
    case "premi":((InvokePattern)x.pattern).Invoke();break;

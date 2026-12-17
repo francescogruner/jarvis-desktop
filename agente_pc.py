@@ -194,6 +194,7 @@ class Agente:
         self.preview = preview
         self.lettura_locale = None
         self.drive = False
+        self.indipendente = False
         self.rapido = False
         self.hide_preview = None
         self.m = m
@@ -380,15 +381,16 @@ class Agente:
         if value:
             azione += ' con «'+value+'»'
         drive = self.drive
+        separato = drive and self.indipendente
         if drive and not _posizione(item):
             raise Interrotto('Nessuna posizione sicura per il mouse. Rendi visibile il controllo.')
         # In modalità fisica il pannello potrebbe coprire il bersaglio prima
         # della conferma. Solo il ponte può portare avanti la finestra approvata.
         if not drive:
             await self._indica(vista.win,item)
-        descrizione = ('Mouse e tastiera · ' if drive else '') + azione
+        descrizione = ('Puntatore Jarvis · ' if separato else 'Mouse e tastiera · ' if drive else '') + azione
         await self._approva(descrizione+' in '+_pulito(vista.win['title'],96)+'?')
-        if self.drive != drive:
+        if self.drive != drive or (drive and separato != self.indipendente):
             raise Interrotto('Modalità cambiata. Richiedi una nuova proposta.')
         if drive and self.hide_preview:
             self.hide_preview()
@@ -399,11 +401,13 @@ class Agente:
         if not current.uguale(vista):
             raise Interrotto('Il contenuto della finestra è cambiato. Ho annullato il gesto.')
         _precedenza(tick)
-        if not drive:
+        if not drive or separato:
             await self._indica(current.win,current.items[i])
         self._attivo()
         _precedenza(tick)
         guard = {'since':tick} if tick is not None else {}
+        if separato:
+            guard['independent'] = True
         result = await helper('drive' if drive else 'act', self.only,
                               win=vista.win['key'], id=item['id'], text=value,**guard)
         if result.get('ok') is not True:

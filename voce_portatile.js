@@ -146,8 +146,8 @@
       if (epoch !== this.epoch || !this.ready) return;
       if (this.talking || this.delegated) {
         this.down = rms < threshold * 0.68 ? this.down + 1 : 0;
-        if (this.delegated && rms > threshold && ++this.voiced === 11) this._pauseLocal();
-        if (this.down >= (this.delegated ? 12 : 32)) {
+        if (this.delegated && rms > threshold && ++this.voiced === 7) this._pauseLocal();
+        if (this.down >= (this.delegated ? 18 : 32)) {
           this._resumeLocal();
           this.talking = this.delegated = false;
           this.up = 0;
@@ -268,6 +268,15 @@
         this._resumeLocal();
       }
       if (this.ready && !this.external) this.onState("Microfono attivo.");
+    }
+
+    // Smart Turn può chiudere una domanda prima della soglia acustica.
+    // Un finale in ritardo non deve mai coprire la voce del turno successivo.
+    endTurn() {
+      if (!this.semanticBargeIn || !this.ready || this.down < 8) return;
+      this.talking = this.delegated = false;
+      this.up = this.voiced = 0;
+      this._resumeLocal();
     }
 
     speak(text) {

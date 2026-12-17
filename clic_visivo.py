@@ -75,6 +75,13 @@ async def ponte(a,goal,piano,rev,op,*,controlla=None,**args):
     """Stop e revoca interrompono anche il processo del gesto già in corso."""
     verifica(a,goal,piano,rev)
     if controlla:controlla()
+    if op=='visual' and getattr(a,'indipendente',False):
+        args['independent']=True
+        if a.preview:
+            # Il ponte ricontrolla fotogramma, input e geometria dopo il puntamento.
+            await a._indica({'key':args['win']},{'x':args['x'],'y':args['y'],'kind':'grafica','width':1,'height':1})
+            verifica(a,goal,piano,rev)
+            if controlla:controlla()
     task=asyncio.create_task(helper(op,a.only,**args))
     try:
         while not task.done():

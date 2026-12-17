@@ -264,6 +264,11 @@ async def physical_canvas(dest):
         outputs = []
         before = None
 
+        def cursor():
+            p=wintypes.POINT()
+            require_lab(user.GetCursorPos(ctypes.byref(p)), "Posizione non disponibile")
+            return p.x,p.y
+        home=cursor()
         async def bridge(op, only, **params):
             nonlocal since, before
             quiet()
@@ -281,6 +286,7 @@ async def physical_canvas(dest):
             result=await desktop.helper(op,only,**params)
             if op=="visual":
                 require_lab(result.get("ok"), "Clic annullato " + str(result.get("reason","")))
+                require_lab(params.get("independent") and cursor()==home, "Cursore non ripristinato")
                 since=tick()
             if op=="snapshot":
                 check_png(result)
@@ -304,6 +310,7 @@ async def physical_canvas(dest):
 
         agent = agente_pc.Agente(Piano(SyntheticModel(),Occhi()),emit,only=pid)
         agent.drive=True
+        agent.indipendente=True
         with patch.object(agente_pc,"helper",bridge),patch.object(clic_visivo,"helper",bridge):
             await asyncio.wait_for(agent.start("Clicca il rettangolo verde nel Laboratorio"),20)
         require_lab(len(outputs)==1 and outputs[0][0]=="finePC", str(outputs))
@@ -314,7 +321,7 @@ async def physical_canvas(dest):
             proc.terminate()
         events=proc.communicate(timeout=3)[0].splitlines()
     require_lab(events.count("canvas")==1 and events.count("active")<=1, "Numero di clic inatteso")
-    print("OK agente, tre conferme sintetiche, un clic fisico su canvas e rettangolo blu verificato")
+    print("OK agente, tre conferme sintetiche, un clic fisico su canvas, cursore ripristinato e rettangolo blu verificato")
 
 
 def physical_test():

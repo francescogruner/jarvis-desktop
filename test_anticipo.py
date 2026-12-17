@@ -29,6 +29,13 @@ class Parlato(unittest.IsolatedAsyncioTestCase):
         self.z.part(s+' per favore')
         if self.z.task:await self.z.task
 
+    async def test_puntatore_indipendente(self):
+        self.z.indipendente=True
+        self.z.preview=AsyncMock(return_value=True)
+        await self.parziali('Jarvis puoi aprire Esempio e poi premi mostra anteprima')
+        self.assertEqual(self.ops,['list','list','focus','list','scan'])
+        self.z.preview.assert_awaited_once_with('test',self.item)
+
     async def test_apri_e_punta(self):
         await self.parziali('Jarvis puoi aprire Esempio e poi premi mostra anteprima')
         self.assertEqual(self.ops,['list','list','focus','list','scan','hover'])

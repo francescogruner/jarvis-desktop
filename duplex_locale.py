@@ -76,13 +76,28 @@ class Duplex:
                 async with http.ws_connect(indirizzo(),max_msg_size=192000,heartbeat=15) as ws:
                     config = {'instructions':'Parla italiano. Rispondi brevemente. Le operazioni sul PC '
                               'sono gestite dal client. Non dire di averle eseguite o approvate.'}
+                    # Il gateway Live di Sophon assume 24 kHz anche in ingresso se
+                    # manca il formato. Il microfono di Jarvis produce sempre 16 kHz.
+                    config['audio']={k:{'format':{'type':'audio/pcm','rate':rate}}
+                                     for k,rate in [('input',16000),('output',24000)]}
                     if profile=='sophon':
                         config['extra_body']={'language':'it'}
-                    else:
-                        config['audio']={k:{'format':{'type':'audio/pcm','rate':rate}}
-                                         for k,rate in [('input',16000),('output',24000)]}
                     await ws.send_json({'type':'session.update','session':config})
+                    if profile=='sophon':
+                        # Il gateway può rifiutare l'aggiornamento dopo l'apertura del socket.
+                        async with A.timeout(18):
+                            while True:
+                                ack=await ws.receive_json()
+                                if ack.get('type')=='session.created':continue
+                                if ack.get('type')!='session.updated':raise ValueError()
+                                audio=ack['session']['audio']
+                                for side in ('input','output'):
+                                    fmt=audio[side]['format']
+                                    if fmt.get('type')!='audio/pcm' or fmt.get('rate')!=config['audio'][side]['format']['rate']:
+                                        raise ValueError()
+                                break
                     if epoch!=self.epoch:return
+                    active_id=None
                     self.ready=True
                     await self.emit('duplexPronto','Voce full duplex collegata sul PC.')
                     sender=A.create_task(self._send(ws,queue))
@@ -94,11 +109,21 @@ class Duplex:
                         event=data.get('type')
                         if event in ('error','session.error','session.end'):break
                         if event=='input_audio_buffer.speech_started':
+                            if self.responding:self.blocked=True
                             await self.emit('tagliaAudio','')
-                        elif event in ('response.created','response.done'):
-                            self.responding=event=='response.created'
+                        elif event=='response.created':
+                            active_id=(data.get('response') or {}).get('id')
+                            self.responding=True
                             self.blocked=False
+                        elif event=='response.done':
+                            done_id=(data.get('response') or {}).get('id')
+                            if active_id and done_id and done_id!=active_id:continue
+                            self.responding=False
+                            # Non riaprire la risposta interrotta all'arrivo di un
+                            # vecchio done. La successiva created sblocca il player.
+                            if active_id:self.blocked=True
                         elif event in ('response.audio.delta','response.output_audio.delta') and not self.blocked:
+                            if active_id and data.get('response_id')!=active_id:continue
                             self.responding=True
                             chunk=data['delta']
                             pcm=base64.b64decode(chunk,validate=True)

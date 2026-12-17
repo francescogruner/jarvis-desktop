@@ -122,6 +122,8 @@ class Anticipo:
         self.emit=emit
         self.only=only
         self.drive=False
+        self.indipendente=False
+        self.preview=None
         self.model=None
         self.wheel_enabled=lambda:False
         self.sent=None
@@ -202,7 +204,8 @@ class Anticipo:
             keyboard=bool(match['tasti'] or match.groupdict().get('pag'))
             self.sent=(direction,keyboard,False)
             self.done=w['key']
-            result=await helper('pagina' if keyboard else 'drive',self.only,win=w['key'],id=targets[0]['id'],since=tick,text='')
+            opts={'independent':True} if self.indipendente and not keyboard else {}
+            result=await helper('pagina' if keyboard else 'drive',self.only,win=w['key'],id=targets[0]['id'],since=tick,text='',**opts)
             if self.rev==rev and result.get('ok') is True:
                 self.sent=(direction,keyboard,True)
                 await self.emit('anticipo','Ho scorso la pagina. Ti ascolto.')
@@ -303,6 +306,11 @@ class Anticipo:
                 matches.append(item)
         if rev!=self.rev or len(matches)!=1 or tick!=_ultimo_input() or not self.drive:return
         self.done=win
+        if self.indipendente:
+            # L'anteprima non deve produrre hover, tooltip o movimenti fisici.
+            if self.preview and await self.preview(win,dict(matches[0])) and rev==self.rev:
+                await self.emit('anticipo','Ti mostro il controllo con il puntatore di Jarvis.')
+            return
         result=await helper('hover',self.only,win=win,id=matches[0]['id'],since=tick)
         if rev==self.rev and result.get('ok'):
             await self.emit('anticipo','Ti seguo con il mouse. Il clic attende il tuo OK.')

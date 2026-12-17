@@ -137,6 +137,12 @@ class Ascolto:
                 await self.close()
             return await self.emit(k,msg)
         if not self.on:return
+        if k=='frenoVoce':
+            # Solo freno. Nessun testo del decoder rapido entra nel piano.
+            # Il decoder generale resta attivo per «fermati, anzi ...».
+            self.fermato=True
+            self.solo_ascolto=self.nativo
+            return await self.emit('resetDialogo','Attività interrotta.')
         if k=='interrompi':
             if self.movimenti:self.movimenti.nuova_frase()
             self.fermato=False
@@ -177,7 +183,7 @@ class Ascolto:
                 msg=correzione
             elif self.fermato or arresto:
                 # Anche un finale incerto dopo uno stop parziale deve restare inerte.
-                self.solo_ascolto=self.nativo and arresto
+                self.solo_ascolto=self.nativo and (arresto or self.solo_ascolto)
                 self.fermato=False
                 self.interrompi()
                 self.cut()

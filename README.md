@@ -79,6 +79,12 @@ Il connettore locale accetta solo il loopback. Verifica che il tuo server esegua
 
 Il microfono continua ad ascoltare mentre senti la risposta. Vosk trascrive in italiano, il modello locale distingue una domanda da un incarico sul PC e la voce di Windows legge una frase alla volta. Prova a chiedere «Come si formano le nuvole?» e poi di’ «Fermati» durante la risposta. Jarvis cerca di distinguere una correzione da un breve «va bene». Se il microfono si scollega, la sessione si ferma.
 
+#### Pause e interruzioni in italiano
+
+Mentre Jarvis risponde, un secondo riconoscitore Vosk usa gli stessi pesi per riconoscere prima «fermati», «aspetta», «annulla», «basta», «stop» e «interrompi». Può fermare una risposta o un gesto. Solo il riconoscimento generale può proporre una nuova richiesta. Un rumore o un assenso possono ancora causare una pausa. Per disattivare il freno anticipato imposta `JARVIS_FRENO=0`.
+
+Per rendere le pause adattive installa `numpy` e `onnxruntime` nello stesso ambiente Python. Salva il file CPU [smart-turn-v3.2-cpu.onnx](https://huggingface.co/pipecat-ai/smart-turn-v3/tree/main) in `modelli`. Jarvis verifica l'hash prima di caricarlo. [Smart Turn](https://github.com/pipecat-ai/smart-turn) valuta una pausa alla volta, usando fino a otto secondi di audio in memoria. Per alcune domande concluse basta una pausa di 380 ms. Le frasi sospese ricevono fino a un secondo e i comandi ordinari mantengono almeno 640 ms. Senza il modello o con `JARVIS_SMART_TURN=0` rimane il tempo fisso di 640 ms.
+
 #### Rettifiche e finestra attiva
 
 Prova con una finestra di lettura già aperta. Di’ «Apri il calendario, anzi no» per annullare, oppure «Apri il calendario, anzi mostrami la calcolatrice» per sostituire la richiesta prima della fine della frase. Servono due istruzioni riconoscibili. In caso di dettatura ambigua o correzione incompleta Jarvis può fermarsi. Un movimento già avvenuto può aver cambiato la vista.
@@ -86,6 +92,20 @@ Prova con una finestra di lettura già aperta. Di’ «Apri il calendario, anzi 
 Con «In questa finestra seleziona il secondo elemento» Jarvis identifica la finestra in primo piano e limita l’incarico a quella finestra. Se la finestra sparisce o cambia titolo si ferma. Per controllare una variazione su più passaggi confronta anche lo stato iniziale. I passaggi che richiedono approvazione mantengono le rispettive conferme.
 
 Con voce italiana locale, monitor intero condiviso, movimenti anticipati, mouse e clic rapido attivi, «Scorri in basso» usa una sola volta la rotella. «Pagina giù» usa la tastiera solo su un controllo in sola lettura che ha già il focus. Per questi comandi brevi basta il riconoscimento locale. Se la destinazione è incerta, Jarvis si ferma.
+
+#### Confronto facoltativo con Fish Audio ATD
+
+[Fish ATD](https://huggingface.co/fishaudio/realtime1-mini-atd) stima quando prendere o cedere la parola. Per una conversazione completa servono anche un modello per la risposta e una voce. La [suite completa](https://github.com/fishaudio/fish-realtime/tree/main/realtime) ha requisiti molto più alti del solo rilevatore.
+
+`confronto_atd.py` confronta il freno di Jarvis e Fish su 13 frasi italiane generate in memoria da Windows. Il test indica al modello che l'assistente sta parlando. Non apre il microfono, non riproduce audio e non esegue azioni. Misura il punto del flusso PCM in cui ciascun motore emette il primo segnale, escluso il tempo di calcolo. Ogni frase è preceduta da 640 ms di silenzio. Per Fish il contesto riparte da zero a ogni frase.
+
+In una prova su RTX 4080 SUPER, «fermati» ha prodotto un'interruzione a 720 ms con Jarvis e un evento `turn_taken` a 975 ms con Fish. Con «sì, va bene» Jarvis ha proseguito, mentre Fish ha segnalato un nuovo turno. Con «basta» Fish ha rilevato la fine del turno senza segnalare prima `turn_taken`. La mediana di calcolo su GPU è stata 152 ms per blocco da 320 ms, escluso il primo blocco di ogni frase, con un picco di 9,25 GiB allocati da PyTorch. È una prova sintetica limitata a una voce, senza eco della stanza. Fish rimane un esperimento separato.
+
+Per ripeterla usa Windows con una voce italiana installata, una GPU CUDA BF16 con almeno 13.000 MiB liberi e un ambiente Python 3.12 separato. Nell'ambiente della prova erano disponibili Vosk con il modello italiano, Torch 2.9.1 CUDA 12.8, Transformers 5.19.0, NumPy e safetensors 0.8.0. Verifica le [condizioni di Fish Audio](https://huggingface.co/fishaudio/realtime1-mini-atd/blob/3fd38d6f911f669452215168e4f97811acee70f7/LICENSE). La prova importa codice Python esterno, dopo averne controllato gli hash. Copia in una cartella vuota esterna al progetto soltanto i file indicati in `HASHES` dalla [revisione verificata](https://huggingface.co/fishaudio/realtime1-mini-atd/tree/3fd38d6f911f669452215168e4f97811acee70f7), circa 9,75 GB. Avvia il comando dalla cartella di Jarvis sostituendo il percorso.
+
+~~~powershell
+python -B confronto_atd.py --confronta "D:\Modelli\fish-atd"
+~~~
 
 #### Modello vocale full duplex facoltativo
 
@@ -109,7 +129,9 @@ Verifica che ci sia memoria libera anche per il modello delle azioni. Haru da so
 
 **Server vocale locale** richiede un servizio compatibile già attivo.
 
-Il profilo __sophon__ è predisposto per [Sophon Realtime](https://github.com/adventists-ai/sophon-realtime). Esempio per un servizio già attivo sulla porta 8780, nella stessa finestra di PowerShell in cui avvierai Jarvis.
+Il profilo __sophon__ si collega al [gateway Live di Sophon](https://github.com/adventists-ai/sophon-realtime/tree/main/live) sulla porta 8780. Per la lingua italiana imposta `SOPHON_LIVE_LANG=it` all'avvio del **server**. Il [gateway](https://github.com/adventists-ai/sophon-realtime/blob/main/live/sophon_live/realtime.py) può altrimenti scegliere l'inglese. Jarvis aspetta la conferma del formato PCM16 mono a 16 kHz in ingresso e 24 kHz in uscita prima di inviare audio. Alcuni server che espongono solo lo stesso percorso WebSocket possono risultare incompatibili. Il protocollo è stato verificato con un server simulato.
+
+Per un servizio già attivo sulla stessa macchina esegui questi comandi nella finestra di PowerShell in cui avvierai Jarvis.
 
 ~~~powershell
 $env:JARVIS_DUPLEX_PROFILE = "sophon"
@@ -138,7 +160,11 @@ Il perimetro dei comandi Windows è indipendente dalla superficie video. Il mode
 
 ### Mouse e tastiera sul desktop
 
-Per impostazione predefinita Jarvis usa i comandi accessibili delle applicazioni. Attiva **Usa mouse e tastiera reali** prima della sessione per vedere il puntatore raggiungere il bersaglio. Dopo la conferma il ponte Windows può fare clic, girare la rotellina o digitare testo Unicode in un campo vuoto verificato. L’opzione usa SendInput e lascia liberi gli appunti. Se riprendi il mouse o cambia il bersaglio, il gesto si interrompe. Un clic già inviato o parte del testo possono restare nell’app. Jarvis evita di ripetere automaticamente il gesto con un altro metodo.
+Per impostazione predefinita Jarvis usa i controlli accessibili delle applicazioni. Attiva **Usa mouse e tastiera reali** per consentire anche gesti fisici. Dopo un aggiornamento riesegui `.\build.ps1` prima di avviare Jarvis.
+
+Con **Puntatore indipendente di Jarvis** selezionato, l’indicatore animato può raggiungere il bersaglio mentre il cursore fisico resta al suo posto. Per pulsanti, selezioni e campi compatibili Jarvis usa Windows UI Automation. Per rotella e superfici disegnate usa il mouse fisico per un istante e prova a ripristinare la posizione solo se non hai ripreso il controllo. È un adattamento del [puntatore di Opensky](https://github.com/saadkamal/opensky/blob/f381708903082ff802ca7e0c8e83c18388d73153/app/pointer.js). Vedi i [crediti](THIRD_PARTY_NOTICES.md).
+
+Deseleziona il puntatore indipendente per vedere il mouse di Windows muoversi e usare la tastiera fisica simulata con SendInput. La finestra può passare in primo piano in entrambe le modalità. Se cambia il bersaglio o intervieni durante il gesto, Jarvis si ferma. Un clic già inviato o parte del testo possono restare nell’app. Un’interruzione del processo durante il gesto può lasciare il cursore sul bersaglio. Jarvis evita di ripetere automaticamente il gesto con un altro metodo.
 
 Con **Anticipa i movimenti mentre parlo**, dopo due riconoscimenti coerenti Jarvis può portare avanti una finestra già aperta. Con il mouse reale attivo può anche leggere localmente i nomi dei controlli della finestra in primo piano e raggiungere un pulsante univoco mentre finisci di parlare. Per esempio, «Porta davanti Word e poi premi Inserisci» può preparare entrambi i movimenti in sequenza se la finestra è aperta e il controllo è univoco. Per le frasi libere il modello locale può indicare il nome esatto già pronunciato. Il classificatore anticipato non riceve elenco delle finestre o immagini. La finestra o il puntatore possono cambiare prima della tua correzione. La digitazione, la lettura dei controlli e i clic fuori dalla navigazione rapida richiedono approvazione.
 

@@ -60,6 +60,15 @@ class Turni(unittest.IsolatedAsyncioTestCase):
         await self.hear.dialogo.task
         self.execute.assert_awaited_once_with('anzi una pagina')
 
+    async def test_freno_rapido_blocca_finale_errato(self):
+        await self.hear.evento('interrompi')
+        await self.hear.evento('frenoVoce')
+        await self.hear.evento('parziale','apri calcolatrice')
+        await self.hear.evento('frase','apri calcolatrice')
+        self.assertIsNone(self.hear.dialogo.task)
+        self.model.call.assert_not_called()
+        self.execute.assert_not_called()
+
     async def test_freno(self):
         for frase in ('no','anzi no','non farlo','aspetta invece non salvare','a nulla'):
             await self.hear.evento('interrompi')
