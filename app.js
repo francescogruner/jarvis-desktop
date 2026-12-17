@@ -237,6 +237,7 @@ async function local(id){
   }
   const instance=voice=new VoceJarvis(buf=>{
     if(epoch!==id||socket.readyState!==1||socket.bufferedAmount>650000)return
+    out?.attenua(instance.delegated && instance.voiced >= 6)
     if(prevSpeaking!==instance.speaking){prevSpeaking=instance.speaking;tx("tts",{on:prevSpeaking})}
     socket.send(new Blob([new Uint8Array([1]),buf]))
   },msg=>{if(epoch===id)$("audio").textContent=msg},()=>{if(id===epoch)cut()},{semanticBargeIn:true,onLost:reason=>{if(id===epoch)shutdown(reason)}})

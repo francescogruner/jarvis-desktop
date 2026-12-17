@@ -109,7 +109,7 @@ python -B confronto_atd.py --confronta "D:\Modelli\fish-atd"
 
 #### Modello vocale full duplex facoltativo
 
-Seleziona **Collega un modello vocale full duplex** e scegli il motore. Vosk continua a trascrivere la voce per il pianificatore. L’audio prodotto dal modello vocale non può approvare gesti o impartire comandi. Usa le cuffie per ridurre il ritorno acustico.
+Seleziona **Collega un modello vocale full duplex** e scegli il motore. Vosk continua a trascrivere la voce per il pianificatore. L’audio prodotto dal modello vocale non può approvare gesti o impartire comandi. Usa le cuffie per ridurre il ritorno acustico. Se inizi a parlare durante la risposta, il lettore abbassa temporaneamente il volume. Un assenso breve lascia proseguire la risposta. Quando il riconoscitore conferma un’interruzione, il lettore svuota la coda audio.
 
 **Haru 4B · GPU del PC** avvia un processo locale quando attivi la voce. Puoi provare [Haru](https://github.com/higurashi-ai/Haru) con una GPU NVIDIA compatibile. L’italiano è sperimentale. Nelle prove il modello ha talvolta ripetuto o frainteso le domande. Per l’uso quotidiano in italiano consigliamo la voce standard.
 

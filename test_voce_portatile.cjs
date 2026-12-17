@@ -305,3 +305,34 @@ test("Un microfono rimosso ferma la sessione una volta sola",async()=>{
   v.stop();
   assert.equal(lost,1);
 });
+
+test("Durante il parlato abbassa e ripristina la voce senza perdere il blocco in coda", async () => {
+  const script = require("node:fs").readFileSync(require("node:path").join(__dirname, "uscita_locale.js"), "utf8");
+  const levels=[], states=[];
+  let stopped=0;
+  const sandbox={atob, AudioContext:class {
+    currentTime=1;
+    state="running";
+    resume(){}
+    createGain(){return {connect(){},gain:{cancelScheduledValues(){},setTargetAtTime(n){levels.push(n)}}}}
+    createBuffer(){return {duration:.02,getChannelData(){return new Float32Array(2)}}}
+    createBufferSource(){return {connect(){},start(){},stop(){stopped++},disconnect(){}}}
+    async close(){}
+  }};
+  const Player=vm.runInNewContext(script+"\nUscitaJarvis",sandbox);
+  const player=new Player(on=>states.push(on));
+  await player.open();
+  player.add("AQABAA==");
+  player.attenua(true);
+  player.attenua(true);
+  player.attenua(false);
+  assert.deepEqual(levels,[.17,1]);
+  assert.equal(stopped,0);
+  assert.equal(player.nodes.size,1);
+  player.attenua(true);
+  player.clear();
+  assert.equal(levels.at(-1),1);
+  assert.equal(stopped,1);
+  assert.deepEqual(states,[true,false]);
+  player.close();
+});
