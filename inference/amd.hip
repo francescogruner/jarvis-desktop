@@ -37,7 +37,7 @@ struct Decoder {
     const Tensor &table;
     vector<int64_t> factors,offsets,sizes;
     hipStream_t stream=nullptr;
-    hipGraphExec_t graphs[10]{};
+    hipGraphExec_t graphs[12]{};
     int batch=1;
     bool tiled=true;
     bool eager,fast,spec,trace=false,bf16=false,q8=false;
@@ -50,6 +50,7 @@ struct Decoder {
     int *remap=nullptr,shortlist=SHORTLIST;
     Byte *head=nullptr;
     Routes *rt;
+    int *pairs;
     static constexpr int BASE=REC+10*MAXCTX*1024;
     int STATE=BASE;
     float *state,*backup,*h,*xn,*lo,*gate,*x,*y,*qkv,*att,*buf,*g,*prob,*proj,*logits;
@@ -87,10 +88,11 @@ struct Decoder {
         if(spec){
             proposals=mem.get<Pick>(4);
             STATE+=MAXCTX*N;
-            rollback=mem.get<float>((width-1)*REC);
+            rollback=mem.get<float>(width*SAVE);
             draft_kv=mem.get<float>(MAXCTX*1024);
         }
         rt=mem.get<Routes>(BLOCK);
+        pairs=mem.get<int>(8*BLOCK);
         state=mem.get<float>(STATE);backup=mem.get<float>(STATE);
         if(spec)hidden=state+BASE;
         h=mem.get<float>(STRIDE*BLOCK);xn=mem.get<float>(STRIDE*BLOCK);lo=mem.get<float>(STRIDE*BLOCK);
@@ -114,7 +116,7 @@ struct Decoder {
         if(spec)propose(1,false,true);
         HIP(hipStreamSynchronize(stream));
         HIP(hipGetLastError());
-        if(!eager)for(int tail=0;tail<(spec?10:4);tail++){
+        if(!eager)for(int tail=0;tail<(spec?12:4);tail++){
             hipGraph_t graph=nullptr;
             HIP(hipStreamBeginCapture(stream,hipStreamCaptureModeThreadLocal));
             dispatch(tail);
@@ -152,6 +154,13 @@ struct Decoder {
             constexpr size_t step_bytes=8u<<20;
             for(size_t off=0;off<t.bytes;off+=step_bytes)
                 HIP(hipMemcpy(p+off,t.data+off,std::min(step_bytes,t.bytes-off),hipMemcpyHostToDevice));
+        }
+        // The device copy is complete. Release this process's page-table
+        // entries for whole source pages only. PLE stays mapped for lookups.
+        if(t.bytes>=1u<<20){
+            auto begin=(uintptr_t(t.data)+4095)&~uintptr_t(4095);
+            auto end=(uintptr_t(t.data)+t.bytes)&~uintptr_t(4095);
+            if(end>begin)(void)madvise(reinterpret_cast<void*>(begin),end-begin,MADV_DONTNEED);
         }
         gpu.emplace(key,p);
         return p;
@@ -220,11 +229,20 @@ struct Decoder {
             if constexpr(DOWN)quantRoutes<<<dim3(8,1,batch),128,0,stream>>>(quant,buf);
             else quant8<<<dim3(4,1,batch),128,0,stream>>>(quant,x);
         }
+        if constexpr(T==Q8){
+            if(q8&&fast&&batch>=2&&batch<=5&&file.at(prefix+"ffn_gate_exps.weight").type==Q8){
+                if constexpr(!DOWN)pairRoutes<<<1,256,0,stream>>>(rt,pairs,batch);
+                experts<T,DOWN,SHARED,true><<<dim3(m/4,9,batch),128,0,stream>>>(w,u,sw,su,DOWN?buf:x,DOWN?proj:buf,rt,quant,pairs);
+                return;
+            }
+        }
         experts<T,DOWN,SHARED><<<dim3(m/4,9,batch),128,0,stream>>>(w,u,sw,su,DOWN?buf:x,DOWN?proj:buf,rt,fast?quant:nullptr);
     }
     template<int SHARED=Q8> void moe(){
-        routerDot<<<dim3(257,1,batch),128,0,stream>>>(f32("ffn_gate_inp.weight",{H,256}),
-            f32("ffn_gate_inp_shexp.weight",bf16?Dim{H,1}:Dim{H}),x,g);
+        auto rw=f32("ffn_gate_inp.weight",{H,256});
+        auto rs=f32("ffn_gate_inp_shexp.weight",bf16?Dim{H,1}:Dim{H});
+        if(batch==5)routerBatch<5><<<257,128,0,stream>>>(rw,rs,x,g);
+        else routerDot<<<dim3(257,1,batch),128,0,stream>>>(rw,rs,x,g);
         select8<<<dim3(1,1,batch),256,0,stream>>>(g,rt);
         if constexpr(SHARED==BF16){
             expert<BF16,false,BF16>();
@@ -278,9 +296,10 @@ struct Decoder {
             if(layer%4!=3){
                 mv("attn_qkv_gate.weight",x,qkv,H,3*A);
                 mv("ssm_beta_alpha.weight",x,g,H,64);
+                auto record=save?save+9*N+(layer-layer/4)*LAYER_SAVE:nullptr;
                 temporal<<<64,128,0,stream>>>(qkv,ssm,f32("ssm_conv1d.weight",{4,N}),g,
-                    f32("ssm_a",{32}),f32("ssm_dt.bias",{32}),g+64,batch,save?save+(ssm-state):nullptr);
-                delta<<<A/4,128,0,stream>>>(ssm+3*N,qkv,g+64,att,batch,save?save+(ssm-state)+3*N:nullptr);
+                    f32("ssm_a",{32}),f32("ssm_dt.bias",{32}),g+64,batch,record);
+                delta<<<A/4,128,0,stream>>>(ssm+3*N,qkv,g+64,att,batch,record?record+3*N:nullptr);
                 headGate<<<dim3(32,1,batch),128,0,stream>>>(att,qkv+N,f32("ssm_norm.weight",{128}));
                 ssm+=3*N+A*128;
                 mv("ssm_out.weight",att,buf,A,H);
@@ -370,6 +389,8 @@ struct Decoder {
             case 7:propose(1,false,false);break;
             case 8:propose(4,false,false);break;
             case 9:propose(BLOCK,false,false);break;
+            case 10:propose(2,false,false);break;
+            case 11:propose(3,false,false);break;
             default:throw runtime_error("invalid graph");
         }
     }
@@ -415,9 +436,10 @@ struct Decoder {
         const int pos=int(ids.size())-1;
         while(draft_cursor<pos-1){
             int rest=pos-1-draft_cursor;
-            int width=rest>=BLOCK?BLOCK:rest>=4?4:1;
-            draft_keys(ids,draft_cursor,width,width==1?7:width==4?8:9);
-            draft_cursor+=width;
+            int count=rest>=BLOCK?BLOCK:std::min(rest,4);
+            int graph=count==BLOCK?9:count==4?8:count==1?7:count+8;
+            draft_keys(ids,draft_cursor,count,graph);
+            draft_cursor+=count;
         }
         vector<int> trial=ids;
         draft_chain(trial,pos);
@@ -438,8 +460,7 @@ struct Decoder {
         }
         // Only recurrent history needs restoring. Causal attention cannot read
         // discarded positions and the next step overwrites them before use.
-        if(used<width)HIP(hipMemcpyAsync(state,rollback+(used-1)*REC,REC*sizeof(float),
-                                    hipMemcpyDeviceToDevice,stream));
+        commitDelta<<<dim3(A*128/256,30),256,0,stream>>>(state,rollback,used,used<width);
         return used;
     }
     void fill(Step& s,const vector<int>& ids,int pos){
@@ -544,7 +565,7 @@ struct Decoder {
                 emit=speculate(ids,out);
                 accepted+=emit-1;
                 drafted+=width-1;
-                if(emit==1)cooldown=3;
+                if(emit==1&&accepted*2<drafted)cooldown=3;
                 // Cut off speculative overhead on low-agreement prose.
                 if(drafted>=15&&accepted*3<drafted)cooldown=limit;
             }else{

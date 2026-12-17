@@ -14,6 +14,9 @@ namespace rdna {
 enum { F32=0, F16=1, Q8=8, Q4K=12, Q5K=13, Q6K=14, IQNL=20, IQXS=23, BF16=30 };
 constexpr int H=2048, N=4*H, A=4096, V=248320, MAXCTX=1024;
 constexpr int REC=9*N+30*(A*128+3*N);
+// A speculative position stores convolution histories and the factors of
+// each rank-one state update. All factors stay in the original FP32 format.
+constexpr int FACTORS=A+H+32, LAYER_SAVE=3*N+FACTORS, SAVE=9*N+30*LAYER_SAVE;
 // Scratch stride for neighboring positions in a single prompt.
 constexpr int STRIDE=9*H, BLOCK=16;
 struct Step { int pos,id; Byte ple[16*256]; };
@@ -190,7 +193,7 @@ template<int TYPE> __global__ void pleConv(float* h,const float* v,const float* 
         float x=norm[i],r=convWeight<TYPE>(w,i*4+3)*x;
         for(int j=0;j<3;j++)r+=hist[((slot+3*j)%9)*N+i]*convWeight<TYPE>(w,4*i+j);
         hist[slot*N+i]=x;
-        if(save&&t+1<count)for(int j=0;j<9;j++)save[REC*t+j*N+i]=hist[j*N+i];
+        if(save&&t+1<count)for(int j=0;j<9;j++)save[SAVE*t+j*N+i]=hist[j*N+i];
         h[i]+=v[i]+swish(r);
         if(t+1<count){ h+=STRIDE; v+=STRIDE; norm+=STRIDE; p+=1; }
     }
@@ -261,7 +264,7 @@ __global__ void temporal(float* a,float *history,const float *w,const float *ba,
         float u=swish(x0*w[i*4]+x1*w[i*4+1]+x2*w[i*4+2]+x3*w[i*4+3]);
         history[i]=x1;history[i+N]=x2;history[i+N*2]=x3;
         if(save&&t+1<count){
-            float *slot=save+REC*t;
+            float *slot=save+SAVE*t;
             slot[i]=x1;slot[N+i]=x2;slot[2*N+i]=x3;
         }
         if(i<A)u/=fmaxf(sqrtf(reduce<128>(u*u)),1e-6f);
@@ -290,21 +293,44 @@ __global__ void delta(float *s,const float* a,const float* params,float* out,int
             r+=state[j]*k[j*32+l];
         }
         float residual=(a[A+col]-sum32(r))*params[h];
+        if(save){
+            auto record=save+SAVE*t;
+            if(!l)record[col]=residual;
+            if(col<16)for(int j=0;j<4;j++)record[A+col*128+j*32+l]=a[H+col*128+j*32+l];
+            if(!(col%128)&&!l)record[A+H+h]=d;
+        }
         float y=0;
         #pragma unroll
         for(int j=0;j<4;j++) {
             int i=j*32+l;
             float f=fmaf(k[i],residual,state[j]);
             state[j]=f;
-            if(save&&t+1<count)save[REC*t+col*128+i]=f;
             y+=f*q[i];
         }
         y=sum32(y);
         if(!l)out[col]=y*rsqrtf(128.f);
         if(t+1<count){ a+=STRIDE; params+=STRIDE; out+=STRIDE; }
     }
-    #pragma unroll
-    for(int j=0;j<4;j++)s[col*128+j*32+l]=state[j];
+    if(!save)for(int j=0;j<4;j++)s[col*128+j*32+l]=state[j];
+}
+// Materialize just the accepted prefix once. Each element replays the
+// same rounded multiply and FMA as delta, without recomputing dot products.
+__global__ void commitDelta(float *state,const float *save,int used,bool restore){
+    int layer=blockIdx.y,i=blockIdx.x*blockDim.x+threadIdx.x;
+    float *target=state+9*N+layer*(3*N+A*128);
+    const float *history=save+9*N+layer*LAYER_SAVE;
+    if(restore){
+        if(!layer&&i<9*N)state[i]=save[(used-1)*SAVE+i];
+        if(i<3*N)target[i]=history[(used-1)*SAVE+i];
+    }
+    int col=i/128,h=col/128;
+    float s=target[3*N+i];
+    for(int t=0;t<used;t++){
+        const auto *record=history+3*N+t*SAVE;
+        float k=record[A+(h%16)*128+i%128];
+        s=fmaf(k,record[col],s*record[A+H+h]);
+    }
+    target[3*N+i]=s;
 }
 __global__ void headGate(float *out,const float* z,const float* weight) {
     out+=blockIdx.z*STRIDE; z+=blockIdx.z*STRIDE;
@@ -489,9 +515,64 @@ template<int IN> DEV float expert8(const Byte *weights,int row,const Quant* u) {
     }
     return sum32(total);
 }
+// One slot per (position, top-8 rank). Pair equal experts across positions
+// before both projections. A negative slot is already handled by its peer.
+// The shared expert has different math and stays on its original path.
+__global__ void pairRoutes(const Routes *rt,int *pairs,int count){
+    int i=threadIdx.x;
+    __shared__ unsigned slots[256];
+    slots[i]=0;
+    __syncthreads();
+    int p=i/8,k=i%8;
+    int expert=p<count?rt[p].index[k]:0;
+    if(p<count)atomicOr(&slots[expert],unsigned(k+1)<<(4*p));
+    __syncthreads();
+    if(p>=count)return;
+    unsigned mask=slots[expert];
+    // An expert occurs at most once in each top-8. Count preceding hits.
+    unsigned hits=(mask|(mask>>1)|(mask>>2)|(mask>>3))&0x11111u;
+    int rank=__popc(hits&((1u<<(4*p))-1));
+    unsigned next=hits&~((1u<<(4*p+4))-1);
+    int peer=i;
+    if(next){
+        int pos=(__ffs(next)-1)/4;
+        peer=pos*8+int((mask>>(4*pos))&15)-1;
+    }
+    pairs[i]=(rank&1)?-1:peer;
+}
+// Each wave reads a single packed row and applies it to two inputs.
+// Keep the original integer dot, scales and reduction order for each column.
+template<int IN> DEV float2 expertPair8(const Byte *weights,int row,const Quant* u,const Quant* v) {
+    constexpr size_t elements=256ull*512*H;
+    auto d=reinterpret_cast<const __half*>(weights)+size_t(row)*(IN/32);
+    auto packed=reinterpret_cast<const int4*>(weights+elements/16+size_t(row)*IN);
+    float x=0,y=0;
+    #pragma unroll
+    for(int j=threadIdx.x&31;j<IN/16;j+=32){
+        int4 a=packed[j],b=reinterpret_cast<const int4*>(u->data)[j],c=reinterpret_cast<const int4*>(v->data)[j];
+        float scale=__half2float(d[j/2]);
+        x+=dp(a.w,b.w,dp(a.z,b.z,dp(a.y,b.y,dp(a.x,b.x,0))))*(scale*u->scale[j/2]);
+        y+=dp(a.w,c.w,dp(a.z,c.z,dp(a.y,c.y,dp(a.x,c.x,0))))*(scale*v->scale[j/2]);
+    }
+    return make_float2(sum32(x),sum32(y));
+}
+// All five verification columns need the shared expert. Unpack each
+// weight once, preserving the 32-lane FP32 FMA sequence of dot<Q8>.
+template<int IN> DEV void sharedFive(const Byte *w,const float *x,float (&t)[5]){
+    #pragma unroll 4
+    for(int j=threadIdx.x&31;j<IN;j+=32){
+        float weight=unpack<Q8>(w,j);
+        #pragma unroll
+        for(int p=0;p<5;p++)t[p]=fmaf(weight,x[p*STRIDE+j],t[p]);
+    }
+    #pragma unroll
+    for(int p=0;p<5;p++)t[p]=sum32(t[p]);
+}
 // Eight routed experts run in one launch. The ninth is the shared Q8 projection.
-template<int T,bool DOWN,int SHARED=Q8> __global__ void experts(const Byte* w,const Byte* up,const Byte* sw,
-           const Byte* su,const float* x,float* y,const Routes* routes,const Quant* quant) {
+template<int T,bool DOWN,int SHARED=Q8,bool PAIRED=false> __global__ void experts(const Byte* w,const Byte* up,const Byte* sw,
+           const Byte* su,const float* x,float* y,const Routes* routes,const Quant* quant,const int *pairs=nullptr) {
+    const auto *inputs=quant;
+    auto *outputs=y;
     x+=blockIdx.z*STRIDE; y+=blockIdx.z*STRIDE; routes+=blockIdx.z;
     if(quant)quant+=blockIdx.z*8;
     constexpr int n=DOWN?512:H, rows=DOWN?H:512;
@@ -499,10 +580,40 @@ template<int T,bool DOWN,int SHARED=Q8> __global__ void experts(const Byte* w,co
     auto input=x+(DOWN?k*n:0);
     float v=0;
     if(k==8){
+        if constexpr(PAIRED&&SHARED==Q8){
+            if(gridDim.z==5){
+                if(blockIdx.z)return;
+                float a[5]{},b[5]{};
+                sharedFive<n>(sw+r*bytes<Q8>(n),input,a);
+                if constexpr(!DOWN)sharedFive<n>(su+r*bytes<Q8>(n),input,b);
+                #pragma unroll
+                for(int p=0;p<5;p++)if(!(threadIdx.x&31))
+                    y[p*STRIDE+k*rows+r]=DOWN?a[p]:swish(a[p])*b[p];
+                return;
+            }
+        }
         v=dot<SHARED>(sw+r*bytes<SHARED>(n),input,n);
         if constexpr(!DOWN)v=swish(v)*dot<SHARED>(su+r*bytes<SHARED>(n),input,n);
     }else if constexpr(T==Q8){
         int row=routes->index[k]*rows+r;
+        if constexpr(PAIRED){
+            int i=blockIdx.z*8+k,peer=pairs[i];
+            if(peer<0)return;
+            if(peer!=i){
+                auto a=quant+(DOWN?k:0),b=inputs+(DOWN?peer:peer/8*8);
+                float2 t=expertPair8<n>(w,row,a,b);
+                if constexpr(!DOWN){
+                    auto u=expertPair8<n>(up,row,a,b);
+                    t.x=swish(t.x)*u.x;
+                    t.y=swish(t.y)*u.y;
+                }
+                if(!(threadIdx.x&31)){
+                    y[k*rows+r]=t.x;
+                    outputs[peer/8*STRIDE+(peer%8)*rows+r]=t.y;
+                }
+                return;
+            }
+        }
         size_t off=size_t(row)*bytes<Q8>(n);
         v=quant?expert8<n>(w,row,quant+(DOWN?k:0)):dot<Q8>(w+off,input,n);
         if constexpr(!DOWN)v=swish(v)*(quant?expert8<n>(up,row,quant):dot<Q8>(up+off,input,n));
@@ -530,6 +641,24 @@ __global__ void splitHC(const Byte* weights,const Quant *q,float *y,int rows) {
     }
     total=reduce<256>(total)*.25f;
     if(!threadIdx.x)y[blockIdx.x]=blockIdx.x<256?swish(total):total;
+}
+template<int W> __global__ void routerBatch(const float *w,const float *s,const float *x,float *g){
+    const auto a=reinterpret_cast<const float4*>(blockIdx.x<256?w+blockIdx.x*H:s);
+    float t[W]{};
+    #pragma unroll
+    for(int i=threadIdx.x;i<H/4;i+=128){
+        auto v=a[i];
+        #pragma unroll
+        for(int p=0;p<W;p++){
+            auto u=reinterpret_cast<const float4*>(x+p*STRIDE)[i];
+            t[p]+=v.x*u.x+v.y*u.y+v.z*u.z+v.w*u.w;
+        }
+    }
+    #pragma unroll
+    for(int p=0;p<W;p++){
+        float result=reduce<128>(t[p]);
+        if(!threadIdx.x)g[p*STRIDE+blockIdx.x]=result;
+    }
 }
 __global__ void routerDot(const float *w,const float *s,const float *x,float *g){
     x+=blockIdx.z*STRIDE; g+=blockIdx.z*STRIDE;

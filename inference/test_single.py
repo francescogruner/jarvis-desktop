@@ -36,6 +36,31 @@ class Single(unittest.TestCase):
         with patch.object(Path, 'glob', return_value=[]), self.assertRaises(RuntimeError):
             bs.temperature()
 
+    def test_hot_load(self):
+        # Linux process signals are mocked so these checks run on Windows too.
+        with patch.object(bs, 'temperature', side_effect=[52, 52, 67, 63, 60, 69]), \
+                patch.object(bs.subprocess, 'Popen') as launch, \
+                patch.object(bs.time, 'sleep'), \
+                patch.object(bs.signal, 'SIGSTOP', 19, create=True), \
+                patch.object(bs.signal, 'SIGCONT', 18, create=True):
+            proc = launch.return_value.__enter__.return_value
+            proc.communicate.side_effect = [bs.subprocess.TimeoutExpired('hip', .075),
+                                            (b'output', b'')]
+            proc.returncode = 0
+            self.assertEqual(bs.guarded(['hip'], b'data'), (b'output', b'', 69, 1))
+            self.assertEqual([c.args[0] for c in proc.send_signal.call_args_list], [19, 18])
+
+    def test_thermal_abort(self):
+        with patch.object(bs, 'temperature', side_effect=[55, 55, 78]), \
+                patch.object(bs.subprocess, 'Popen') as launch:
+            proc = launch.return_value.__enter__.return_value
+            proc.communicate.side_effect = bs.subprocess.TimeoutExpired('hip', .075, output=b'R ')
+            proc.poll.return_value = None
+            with self.assertRaisesRegex(RuntimeError, 'thermal stop'):
+                bs.guarded(['hip'], b'data')
+            proc.kill.assert_called_once_with()
+            proc.send_signal.assert_not_called()
+
     def test_mismatch(self):
         ref = ([1, 2], b'hi', 1, {})
         other = ([2, 1], b'hi', 1, {})

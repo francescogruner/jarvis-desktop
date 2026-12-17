@@ -39,7 +39,7 @@ def guarded(command, payload, available=None):
         nonlocal peak
         current = temperature()
         peak = max(peak, current)
-        if current >= 80:
+        if current >= 78:
             raise RuntimeError(f'thermal stop at {current:.2f} C')
         if time.monotonic() - start > 360:
             raise TimeoutError('worker timeout')
@@ -52,17 +52,17 @@ def guarded(command, payload, available=None):
         try:
             while True:
                 try:
-                    out, err = p.communicate(payload, timeout=0.25)
+                    out, err = p.communicate(payload, timeout=0.075)
                     sample()
                     break
                 except subprocess.TimeoutExpired as pending:
                     payload = None
-                    if sample() >= 72 and not pending.output:
+                    if sample() >= 67 and not pending.output:
                         p.send_signal(signal.SIGSTOP)
                         pauses += 1
                         try:
-                            while sample() >= 65:
-                                time.sleep(0.4)
+                            while sample() >= 61:
+                                time.sleep(0.125)
                         finally:
                             p.send_signal(signal.SIGCONT)
         finally:

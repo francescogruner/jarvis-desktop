@@ -2,7 +2,44 @@
 
 Questo motore sperimentale genera testo con [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B). Esegue l'inferenza direttamente sulla GPU AMD. È separato dal [motore C11 basato su llama.cpp](README.md). Condivide con quest'ultimo il protocollo a righe per Jarvis.
 
-**Quando usarlo**. Per sperimentare con i kernel su Linux e con richieste brevi. Nelle prove qui sotto il motore Vulkan era ancora più veloce e rispondeva meglio al test in italiano. Il modello predefinito dell'app resta selezionabile.
+Questo motore serve a sperimentare con i kernel su Linux e con richieste brevi. Il contesto massimo del percorso HIP è 1.024 token. Per conversazioni lunghe e più richieste concorrenti conviene mantenere il server Vulkan. Il modello predefinito dell'app resta selezionabile.
+
+## Ottimizzazioni HIP per Q8_0
+
+**84,28 token/s di mediana su nove generazioni** nella prova Python descritta sotto. Una sola sessione, 280 token emessi per risposta, ragionamento incluso. Il picco di velocità è stato 85,03 token/s. I tempi di generazione escludono il primo token e il caricamento. Le tre mediane che includono l'elaborazione della domanda a modello caricato sono 73,14, 79,77 e 79,93 token/s.
+
+| Configurazione | Proposte accettate | Mediana token/s | Picco CPU o GPU durante la prova |
+| --- | ---: | ---: | ---: |
+| Versione [e6d7ee3](https://github.com/francescogruner/jarvis-desktop/commit/e6d7ee31375665b0ae9f7dba811c62be7b29e4c7), nuova misura | 189/256 | 77,61 | 68,88 °C |
+| Nuova versione senza proposte | — | 42,38 | 68,75 °C |
+| Quattro proposte, prima serie | 202/300 | 77,47 | 69,75 °C |
+| Quattro proposte, seconda serie | 202/300 | 84,28 | 67,25 °C |
+| Quattro proposte, terza serie | 202/300 | 84,41 | 68,63 °C |
+
+[Misure complete delle varianti e impronte degli ID](kernels.csv). Le prove usano `--int8` come il riferimento, la stessa coppia di file GGUF e 32.768 ID selezionati per frequenza per la sola previsione. Il confronto appaiato tra generazione diretta e terza serie ha verificato ID, byte e motivo di arresto, riscaldamento compreso. La prova con 8.192 ID ha accettato soltanto 10 proposte su 32 prima del passaggio alla generazione diretta. La mediana è scesa a 42,81 token/s.
+
+I limiti CPU erano il 105% di un core per `reference` e l'82% per le altre prove. La riga `profile` ripete il vecchio percorso con i cronometri attivi. `adaptive` prova da sola la nuova regola di pausa. `pairs` riusa le righe degli esperti comuni a due posizioni. `compact` aggiunge il salvataggio dei fattori dello stato ricorrente. `router` aggiunge il calcolo del router su cinque posizioni, il rilascio delle pagine sorgente e la regola adattiva. Le serie finali includono il riuso dei pesi dell'esperto condiviso su cinque posizioni e la preparazione in blocco delle chiavi della previsione. Altri servizi erano in esecuzione. La variabilità delle serie e i limiti CPU diversi impediscono di attribuire tutto il guadagno a un singolo kernel.
+
+Con quattro proposte, lo spazio GPU riservato al ripristino dello stato passa da **252,38 a 19,00 MiB**. Il kernel conserva i fattori degli aggiornamenti in FP32, poi applica soltanto il prefisso accettato. Il test [test_amd.hip](test_amd.hip) confronta bit per bit lo stato dopo uno, due, tre, quattro e cinque passi e le proiezioni degli esperti per gruppi da due a cinque posizioni. Durante il caricamento `MADV_DONTNEED` rilascia le pagine intere della mappatura del processo dopo la copia sul dispositivo. La tabella PLE resta consultabile.
+
+Una prova di profilazione con il vecchio controllo termico si è interrotta al campione di 81,38 °C durante il caricamento. È esclusa dalle misure di velocità. Le nuove soglie sono descritte sotto. Nessuna modifica alle frequenze o al profilo energetico del sistema.
+
+Nella nuova prova in italiano, la generazione diretta e quella con quattro proposte hanno fornito le stesse dodici sequenze di ID, gli stessi byte e lo stesso arresto. Entrambe hanno risolto 10 casi su 12, con errori nei casi 9 e 11. Questo controllo riguarda il percorso Q8 con attivazioni INT8.
+
+Per ripetere una serie, costruisci la lista da 32.768 ID come descritto sotto. Esegui `python3 bench_single.py ./jarvis-hip "$MODEL" --int8 --depths 4 --draft-vocab vocab.txt`. La velocità varia con il formato della domanda, il contesto e la lunghezza della risposta. Il risultato su un singolo problema di programmazione non misura l'accuratezza su altri compiti.
+
+### Confronto separato con il server Vulkan Q4
+
+Con UD-Q4_K_M la nuova versione HIP ha riprodotto i 512 token del controllo precedente di [single.csv](single.csv) con due proposte, contesto 1.024 e lista predefinita. Ha misurato 62,56, 67,14 e 67,21 token/s.
+
+Per il server [llama.cpp 8e821c7](https://github.com/ggml-org/llama.cpp/commit/8e821c7292c94a291e9b8e8ae4b4bf0debcb0e5b) abbiamo avviato due processi Vulkan isolati, uno alla volta. Stessi pesi Q4, una richiesta per volta, due slot, `-c 131072 -ctk f16 -ctv f16 -np 2 -ngl 999 -fa on -t 2 -tb 2 --no-warmup --lazy-mode on --fit off --spec-type draft-mtp --spec-draft-n-max 2`. Dopo 32 token di riscaldamento, tre richieste Chat Completions da 512 token con temperatura 0 e top-k 1. Le velocità vengono da `timings.predicted_per_second`.
+
+| GGML_VK_MAX_NODES_PER_SUBMIT | Prova 1 | Prova 2 | Prova 3 | Mediana token/s | Picco |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Assente | 82,67 | 81,46 | 82,59 | 82,59 | 68,75 °C |
+| 30 | 80,39 | 80,73 | 82,03 | 80,73 | 67,63 °C |
+
+Le impronte dei messaggi corrispondono fra le due configurazioni nella stessa posizione, mentre cambiano tra le tre richieste. Queste misure non giustificano l'aggiunta del parametro al servizio. I tempi del server Vulkan e quelli di HIP usano contesti, risposte e cronometri diversi.
 
 ## Q8_0 e sessione singola
 
@@ -28,7 +65,7 @@ python3 bench_single.py ./jarvis-hip "$MODEL" --int8 --depths 2 4 3
 
 Per ogni configurazione il test carica un processo nuovo, invia la richiesta con limite 32 e ripete tre volte la stessa domanda con limite 512. Esclude il riscaldamento e confronta le tre uscite fra loro e con il controllo diretto, inclusi ID, byte e motivo di arresto. Il test esclude il caricamento del modello dai tempi. `median` misura gli intervalli dopo il primo token e `median_total` comprende anche l'elaborazione del prompt a modello residente. Le istruzioni possono essere in cache, le risposte vengono rigenerate. Le frequenze di CPU e GPU sono quelle di sistema.
 
-Il test attende una lettura sotto 60 °C prima di avviare ogni processo. Interroga i sensori ogni 250 ms circa e usa il valore maggiore. Sospende il caricamento a partire da 72 °C e lo riprende sotto 65 °C. Ferma il proprio processo a 80 °C o se manca un sensore. Sono scelte cautelative del banco di prova. Il binario da solo non esegue questo monitoraggio.
+Il test attende una lettura sotto 60 °C prima di avviare ogni processo. Durante il lavoro usa il valore maggiore fra i due sensori. Richiede un controllo ogni 75 ms e ogni 125 ms in pausa. Sospende il caricamento a partire da 67 °C e lo riprende sotto 61 °C. Ferma il proprio processo a 78 °C o se manca un sensore. Il campionamento può rilevare picchi oltre la soglia. Sono scelte cautelative del banco di prova. Il binario da solo non esegue questo monitoraggio.
 
 ### Ottimizzazioni disponibili
 
@@ -46,7 +83,7 @@ python3 bench_single.py ./jarvis-hip "$MODEL" --int8 --depths 2 4 --draft-vocab 
 
 ### Risultati Q8_0 sulla Radeon 8060S
 
-[Misure individuali e impronte degli ID](single.csv) su Ryzen AI Max+ 395 e Radeon 8060S, Linux. Una corsia attiva, `--int8` per tutte le righe HIP. Contesto allocato di 1.024 token. Stessa richiesta di programmazione, limite 512. La generazione Q8 si è chiusa spontaneamente dopo 280 token. Il controllo diretto e i percorsi MTP hanno prodotto la stessa sequenza su questo caso.
+[Misure della versione precedente e impronte degli ID](single.csv) su Ryzen AI Max+ 395 e Radeon 8060S, Linux. Una corsia attiva, `--int8` per tutte le righe HIP. Contesto allocato di 1.024 token. Stessa richiesta di programmazione, limite 512. La generazione Q8 si è chiusa spontaneamente dopo 280 token. Il controllo diretto e i percorsi MTP hanno prodotto la stessa sequenza su questo caso.
 
 | Proposte per passo | Accettate / proposte | Prova 1 | Prova 2 | Prova 3 | Mediana token/s | Con prompt token/s |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -108,7 +145,7 @@ Nel test italiano su 12 casi brevi il Q8_0 ha ottenuto **10/12** in tutte e tre 
 
 Per provare la previsione MTP passa `--mtp` al binario o a `local_api.py`, oppure `mtp=True` a `Resident`. L'adattatore di Jarvis accetta `JARVIS_AMD_MTP=1`. Usa questa opzione solo sul binario HIP e sui GGUF Q4 e Q8 indicati, con lo strato `blk.40.nextn`. Il percorso diretto resta il predefinito. Dalla riga di comando puoi usare fino a 1.024 token di contesto. Il valore predefinito e il limite HTTP restano 512.
 
-L'idea di limitare il vocabolario della sola previsione viene dalla [prova di sudoingX sulla Radeon 8060S](https://github.com/sudoingX/qwen4-35b-mtp/blob/master/strix-halo/README.md). Qui lo strato MTP riceve lo stato del modello e l'ultimo token. Propone tre token tra i primi 32.768 ID. Il modello principale valuta quattro posizioni in blocco con tutte le 248.320 voci. Alla prima divergenza emette la scelta del modello principale e ripristina lo stato ricorrente e delle convoluzioni al punto corretto. L'attenzione causale ignora le posizioni scartate. Se la prima proposta viene respinta, il motore attende tre passi prima di riprovare. Dopo almeno 15 proposte, se ne accetta meno di un terzo, continua in modalità diretta fino alla fine della risposta.
+L'idea di limitare il vocabolario della sola previsione viene dalla [prova di sudoingX sulla Radeon 8060S](https://github.com/sudoingX/qwen4-35b-mtp/blob/master/strix-halo/README.md). Qui lo strato MTP riceve lo stato del modello e l'ultimo token. Propone tre token tra i primi 32.768 ID. Il modello principale valuta quattro posizioni in blocco con tutte le 248.320 voci. Alla prima divergenza emette la scelta del modello principale e ripristina lo stato ricorrente e delle convoluzioni al punto corretto. L'attenzione causale ignora le posizioni scartate. La versione attuale attende tre passi dopo il rifiuto della prima proposta solo se il tasso cumulativo di accettazione è sotto il 50%. Dopo almeno 15 proposte, se ne accetta meno di un terzo, continua in modalità diretta fino alla fine della risposta.
 
 ```sh
 python3 bench_mtp.py ./jarvis-hip "$MODEL" --int8 --task code
