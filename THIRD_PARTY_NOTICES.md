@@ -1,4 +1,18 @@
+# Third-party notices
+
+## Windows installer
+
+Jarvis Desktop's MIT license covers its original work. The packaged components retain their own licenses.
+
+* [CPython 3.14.11](https://www.python.org/downloads/release/python-31411/) is the official Windows x64 embedded distribution. The installer configures the module search path in python314._pth. Its license and component notices are in runtime/LICENSE.txt.
+* The Python packages are listed with hashes in [windows.lock](packaging/windows.lock). Each installed distribution contains license files under its own .dist-info directory in runtime/packages. These include the licenses for Pillow's bundled libraries and aiohttp's llhttp.
+* Setup was built with [Inno Setup](https://jrsoftware.org/isinfo.php), copyright © 1997–2026 Jordan Russell. Portions copyright © 2000–2026 Martijn Laan.
+
+No AI or speech recognition model weights are distributed in this installer. External models and services have separate terms.
+
 ## Opensky
+
+The Windows pointer lending and restoration logic in DesktopBridge.cs adapts code from Opensky. Its original MIT notice follows.
 
 Il percorso Windows per l'uso temporaneo del puntatore in `DesktopBridge.cs` adatta il meccanismo di prestito e restituzione di [app/pointer.js](https://github.com/saadkamal/opensky/blob/f381708903082ff802ca7e0c8e83c18388d73153/app/pointer.js). Jarvis dà precedenza al mouse fisico, senza bloccarlo. Su un controllo accessibile usa Windows UI Automation direttamente.
 

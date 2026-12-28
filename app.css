@@ -18,7 +18,7 @@ button,input[type=text]{min-width:0;background:#25272c;border:1px solid #393c41;
 button,summary{cursor:pointer}button:enabled:hover{border-color:var(--gold);filter:brightness(1.08)}button:disabled{opacity:.52;cursor:default}
 button:focus-visible,input:focus-visible,summary:focus-visible{outline:2px solid var(--gold);outline-offset:3px}
 #start,.gold{background:var(--gold);color:#25190b;border-color:transparent}
-#start{margin-top:19px;width:100%;font-size:16px}#start span{margin-left:6px}
+#start{margin-top:19px;width:100%;font-size:16px}#start span[aria-hidden]{margin-left:6px}
 .tools{justify-content:space-between;flex-wrap:wrap}.danger{color:#ffb5af;background:#3a2024;border-color:#603439}
 #signals,#audio,#partial{margin-top:6px}#partial{color:var(--gold)}
 #turn,#decision{border-top:1px solid var(--line);margin-top:12px;padding-top:12px}
@@ -35,3 +35,18 @@ details{padding:13px 20px;font-size:14px}ol{padding-left:19px;color:#c9cbd1}li{m
 
 #modelRow{align-items:center;justify-content:space-between;flex-wrap:wrap}select{font:inherit;color:var(--ink);background:#212327;border:1px solid #44454a;border-radius:10px;padding:8px;max-width:100%;min-width:0}
 #puntoVisivo{width:100%;height:auto;max-height:38vh;object-fit:contain;margin:8px 0;border-radius:10px;background:#151515}
+
+#lang{font-size:13px;border-radius:20px;padding:6px 9px}
+.topline,#try{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+#refresh{font-size:13px;background:transparent;color:var(--gold);padding:4px 8px;min-height:34px;border-color:transparent}
+#how{margin:-10px 0 15px}
+#advanced{padding:12px 14px;border-radius:12px;background:#121417;margin:18px 0 0}
+#advanced summary{font-weight:600;color:#ddd}
+#advanced[open] summary{margin-bottom:18px}
+#advanced .note,#advanced small{display:block;color:var(--muted);font-size:13px;margin:6px 0 14px}
+#try{margin:20px 0 0;border-top:1px solid var(--line);padding-top:18px}
+#try h2{font-size:15px;margin-bottom:3px}
+#try .note{font-size:13px}
+#result{color:#c7e9dc;line-height:1.55;font-size:14px;padding-top:12px}
+#check{border:1px solid #41675b;background:#20332e;color:#b1ebd8}
+@media(max-width:520px){header{gap:7px;flex-wrap:wrap}#badge{max-width:37%;font-size:12px}#check{width:100%}#refresh{padding-inline:0}#try{gap:10px}}

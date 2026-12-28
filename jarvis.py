@@ -8,6 +8,7 @@ import re
 import secrets
 import os
 import webbrowser
+import importlib.util
 from aiohttp import web,WSMsgType
 from agente_pc import Agente
 from puntatore_pc import Puntatore
@@ -51,6 +52,7 @@ async def arresto_globale(session,rev,user=None):
 
 class Session:
     def __init__(self,ws,only=0):
+        self.english=False
         self.ws=ws
         self.occhi=Occhi()
         self.plan=Piano(None,self.occhi)
@@ -114,6 +116,7 @@ class Session:
 
     async def configure(self,d):
         await self.stop()
+        self.english=d.get('lang')=='en'
         mode=d.get('mode')
         if mode not in ('locale','openai'):raise ValueError()
         cloud=mode=='openai'
@@ -165,9 +168,16 @@ class Session:
         else:
             await self.emit(k,msg)
 
-    async def health(self):
-        try:await self.emit('finePC',await diagnostica.riepilogo())
-        except Exception:await self.emit('errorePC','Diagnostica non disponibile.')
+    async def health(self,setup=False,english=False):
+        try:
+            if english:
+                report=diagnostica.summary_en(await diagnostica.raccogli())
+            else:
+                report=await diagnostica.riepilogo()
+            await self.emit('checkup' if setup else 'finePC',report)
+        except Exception:
+            await self.emit('checkup' if setup else 'errorePC',
+                            'PC check unavailable.' if english else 'Diagnostica non disponibile.')
 
     async def command(self,text):
         if not self.configured or not isinstance(text,str) or not 1<=len(text.strip())<=430:return
@@ -178,9 +188,9 @@ class Session:
             await self.emit('reset','Attività interrotta.')
             return
         await self.emit('goal',text)
-        if re.fullmatch(r'(?i)(?:fai |esegui )?(?:un )?check[ -]?up(?: (?:del|al) (?:sistema|pc|computer))?[.?! ]*',text):
+        if re.fullmatch(r'(?i)(?:(?:run (?:a )?)?(?:system|pc) check|(?:fai |esegui )?(?:un )?check[ -]?up(?: (?:del|al) (?:sistema|pc|computer))?)[.?! ]*',text):
             self.history.clear()
-            self.work=A.create_task(self.health())
+            self.work=A.create_task(self.health(english=self.english))
         else:self.agent.start(self.history.goal(text))
 
     async def event(self,d):
@@ -189,10 +199,16 @@ class Session:
         if k=='stop':
             await self.stop()
             return await self.emit('stopped','Sessione chiusa.')
+        if k=='checkup' and not self.configured:
+            # Authenticated, local-only diagnostic. No model or desktop agent.
+            if not self.work or self.work.done():
+                self.work=A.create_task(self.health(setup=True,english=d.get('lang')=='en'))
+            return
         if k=='models' and not self.configured:
             try:models=await Modello.elenco_locale()
             except Exception:models=[]
-            return await self.emit('models','',names=models,default=os.getenv('JARVIS_LOCAL_MODEL',''),motoreC=stato_motore())
+            return await self.emit('models','',names=models,default=os.getenv('JARVIS_LOCAL_MODEL',''),motoreC=stato_motore(),
+                                   vosk=importlib.util.find_spec('vosk') is not None)
         if k=='start':
             try:await self.configure(d)
             except Exception:
@@ -252,7 +268,7 @@ class Session:
                 await self.rapido.aggiorna()
             if self.occhi.total%8==1:await self.emit('frame',str(self.occhi.total))
 
-async def serve(port=0):
+async def serve(port=0,connected=None):
     state={'busy':False,'used':False}
     key=secrets.token_urlsafe(32)
     closed=A.Event()
@@ -274,6 +290,7 @@ async def serve(port=0):
             if first.type!=WSMsgType.TEXT or not secrets.compare_digest(first.data.encode(),key.encode()):return ws
             state['used']=True
             appstate=Session(ws)
+            if connected is not None:connected.set()
             await appstate.emit('hello','Sessione locale pronta.')
             async for msg in ws:
                 if msg.type==WSMsgType.TEXT:
@@ -303,9 +320,11 @@ async def serve(port=0):
 
 async def main():
     if not (BASE/'DesktopBridge.exe').is_file():raise SystemExit('Prima esegui .\\build.ps1 per compilare il ponte Windows.')
-    url,runner,closed=await serve()
+    connected=A.Event()
+    url,runner,closed=await serve(connected=connected)
     try:
         if not webbrowser.open(url,new=1):raise SystemExit('Nessun browser disponibile.')
+        await A.wait_for(connected.wait(),120)
         print('Jarvis Desktop attivo sul PC. Chiudi la scheda per uscire.')
         await closed.wait()
     finally:await runner.cleanup()

@@ -10,72 +10,84 @@
  <svg class="wave" viewBox="0 0 42 38" stroke="currentColor" stroke-width="3" stroke-linecap="round" fill="none" aria-hidden="true"><path d="M3 16v6m6-12v18M15 5v28M21 1v36M27 8v22M33 13v12m6-9v6"/></svg>
  <h1>Jarvis <span>Desktop</span></h1>
  <span id="badge">In attesa</span>
+ <select id="lang" aria-label="Interface language / Lingua">
+  <option value="en">English</option><option value="it" selected>Italiano</option>
+ </select>
 </header>
 <section id="setup">
- <h2>Come vuoi lavorare?</h2>
- <fieldset id="choices"><legend>Motore</legend>
-  <label><input type="radio" name="backend" value="locale" checked> Locale</label>
+ <div class="topline"><h2><span data-en="Choose a model">Come vuoi lavorare?</span></h2><button id="refresh" disabled><span data-en="Refresh models">Aggiorna modelli</span></button></div>
+ <fieldset id="choices"><legend><span data-en="Provider">Motore</span></legend>
+  <label><input type="radio" name="backend" value="locale" checked> <span data-en="Local">Locale</span></label>
   <label><input type="radio" name="backend" value="openai"> OpenAI</label>
  </fieldset>
- <p id="engine">Usa un modello sul PC tramite Ollama o LM Studio. Per parlare serve anche Vosk.</p>
- <label id="motoreCRow" hidden><input type="checkbox" id="motoreC"> Usa il motore C con GGUF</label>
+ <p id="engine">Avvia un modello in Ollama sul PC o configura LM Studio. Per la voce locale servono Vosk e il modello italiano.</p>
+ <p class="note" id="how"><span data-en="Commands work best in Italian. Start with the keyboard.">Comandi ottimizzati per l’italiano. Per iniziare basta la tastiera.</span></p>
+ <label id="motoreCRow" hidden><input type="checkbox" id="motoreC"> <span data-en="Use the experimental C engine with GGUF">Usa il motore C con GGUF</span></label>
  <div id="supportoCRow" hidden>
-  <label><input type="checkbox" id="supportoC"> Autorizzo il modello locale di supporto</label>
-  <p class="note">Può ricevere immagini quando condividi lo schermo e la richiesta completa se il motore C supera il limite o fallisce. Serve per i piani PC lunghi. Nessun passaggio a OpenAI.</p>
+  <label><input type="checkbox" id="supportoC"> <span data-en="Allow a local fallback model">Autorizzo il modello locale di supporto</span></label>
+  <p class="note"><span data-en="This model can receive shared images and your full request if the C engine fails or reaches its limit. Long desktop plans need it. Everything stays on the local backend.">Può ricevere immagini quando condividi lo schermo e la richiesta completa se il motore C supera il limite o fallisce. Serve per i piani PC lunghi. Nessun passaggio a OpenAI.</span></p>
  </div>
  <label id="modelRow" for="model"><span id="modelLabel">Modello locale</span>
-   <select id="model"><option value="">Predefinito del server</option></select>
+   <select id="model"><option value="" data-en="Server default">Predefinito del server</option></select>
  </label>
  <div id="consents" hidden>
-  <label><input type="checkbox" id="consent"> Autorizzo le chiamate API a pagamento, incluse richieste, nomi delle app e contenuto delle finestre approvate.</label>
-  <label><input type="checkbox" id="images"> Posso inviare anche fotogrammi dello schermo condiviso durante il lavoro.</label>
+  <label><input type="checkbox" id="consent"> <span data-en="I agree to paid API calls and sending my requests, app names and approved window contents to OpenAI.">Autorizzo le chiamate API a pagamento, incluse richieste, nomi delle app e contenuto delle finestre approvate.</span></label>
+  <label><input type="checkbox" id="images"> <span data-en="Also allow frames from the screen I choose to share.">Posso inviare anche fotogrammi dello schermo condiviso durante il lavoro.</span></label>
  </div>
- <label><input type="checkbox" id="drive"> Usa mouse e tastiera reali</label>
-  <label><input id="indipendente" type="checkbox" checked> Puntatore indipendente di Jarvis</label>
-<p class="note">Sui controlli accessibili il tuo mouse rimane fermo. Per la rotella e i clic grafici Jarvis lo usa per un istante e lo riporta al suo posto se non intervieni.</p>
-  <p class="note">La digitazione richiede il tuo OK. Puoi controllare il punto prima di un clic su un oggetto disegnato.</p>
-  <label><input type="checkbox" id="rapido" checked aria-describedby="limitiRapido"> Clic rapido con OCR locale</label>
-  <p class="note" id="limitiRapido">Con mouse reale e Schermo intero, nei lettori compatibili Jarvis può fare un clic senza conferma su pagina precedente o successiva, zoom e riproduzione o pausa. Servono un comando esplicito, un’etichetta leggibile e una barra stabile. Per icone sole, casi dubbi o OpenAI resta la conferma.</p>
+ <details id="advanced">
+  <summary><span data-en="Mouse, keyboard and voice">Mouse, tastiera e voce</span></summary>
+ <label><input type="checkbox" id="drive"> <span data-en="Use my physical mouse and keyboard">Usa mouse e tastiera reali</span></label>
+  <label><input id="indipendente" type="checkbox" checked> <span data-en="Use the independent Jarvis pointer">Puntatore indipendente di Jarvis</span></label>
+<p class="note"><span data-en="Accessible controls leave your mouse in place. For scrolling and visual clicks, Jarvis borrows it briefly and restores it unless you intervene.">Sui controlli accessibili il tuo mouse rimane fermo. Per la rotella e i clic grafici Jarvis lo usa per un istante e lo riporta al suo posto se non intervieni.</span></p>
+  <p class="note"><span data-en="Typing requires approval. Check the target before allowing a visual click.">La digitazione richiede il tuo OK. Puoi controllare il punto prima di un clic su un oggetto disegnato.</span></p>
+  <label><input type="checkbox" id="rapido" aria-describedby="limitiRapido"> <span data-en="Enable quick clicks with local OCR">Clic rapido con OCR locale</span></label>
+  <p class="note" id="limitiRapido"><span data-en="With physical input and full-screen sharing, the local backend can click labeled page, zoom and playback controls without confirmation on a stable toolbar after an explicit command. Ambiguous targets, icons and OpenAI still require approval.">Con mouse reale e Schermo intero, nei lettori compatibili Jarvis può fare un clic senza conferma su pagina precedente o successiva, zoom e riproduzione o pausa. Servono un comando esplicito, un’etichetta leggibile e una barra stabile. Per icone sole, casi dubbi o OpenAI resta la conferma.</span></p>
  <label><input type="checkbox" id="voice"> <span id="voiceLabel">Usa la voce italiana offline</span></label>
- <label id="duplexRow" hidden><input type="checkbox" id="duplex"> Collega un modello vocale full duplex</label>
- <label id="nativeRow" hidden>Motore vocale
- <select id="native"><option value="server">Server vocale locale</option><option value="haru">Haru 4B · GPU del PC</option></select></label>
- <p class="note" id="duplexNote" hidden>Haru richiede pesi e ambiente CUDA separati. Italiano sperimentale. Puoi già interrompere la voce italiana standard.</p>
- <label><input type="checkbox" id="early" disabled> Anticipa i movimenti mentre parlo</label>
-  <small>Può mostrare una finestra e puntare un controllo. Il modello locale può interpretare la frase parziale. Il clic rapido parte solo a frase finita. In locale, con movimenti anticipati, mouse e clic rapido attivi, condividendo Schermo intero puoi dire «Scorri in basso e poi…». Jarvis può girare la rotellina una volta mentre parli se trova una sola area scorrevole in primo piano. Con «Scorri in basso con la tastiera e poi…» usa PagGiù sul testo in sola lettura già attivo.</small>
- <p class="note">Dopo due riconoscimenti coerenti Jarvis può portare avanti una finestra. Con il mouse reale può anche cercare il pulsante nella finestra attiva e raggiungerlo prima del tuo OK. Per i gesti ordinari serve la tua conferma.</p>
- <button id="start" disabled>Avvia sessione <span aria-hidden="true">→</span></button>
+ <label id="duplexRow" hidden><input type="checkbox" id="duplex"> <span data-en="Connect a full-duplex speech model">Collega un modello vocale full duplex</span></label>
+ <label id="nativeRow" hidden><span data-en="Speech engine">Motore vocale</span>
+ <select id="native"><option value="server" data-en="Local speech server">Server vocale locale</option><option value="haru" data-en="Haru 4B · PC GPU">Haru 4B · GPU del PC</option></select></label>
+ <p class="note" id="duplexNote" hidden><span data-en="Haru needs separate weights and a CUDA environment. Italian is experimental. You can already interrupt standard Italian speech.">Haru richiede pesi e ambiente CUDA separati. Italiano sperimentale. Puoi già interrompere la voce italiana standard.</span></p>
+ <label><input type="checkbox" id="early" disabled> <span data-en="Anticipate movement while I speak">Anticipa i movimenti mentre parlo</span></label>
+  <small><span data-en="A partial utterance can be sent to the local model to show a window or point at a control. Quick clicks wait for the full request. With local control, physical input, quick clicks and full-screen sharing, a spoken scroll command can move the wheel once in a single active scroll area, or use Page Down in focused read-only text.">Può mostrare una finestra e puntare un controllo. Il modello locale può interpretare la frase parziale. Il clic rapido parte solo a frase finita. In locale, con movimenti anticipati, mouse e clic rapido attivi, condividendo Schermo intero puoi dire «Scorri in basso e poi…». Jarvis può girare la rotellina una volta mentre parli se trova una sola area scorrevole in primo piano. Con «Scorri in basso con la tastiera e poi…» usa PagGiù sul testo in sola lettura già attivo.</span></small>
+ <p class="note"><span data-en="After two matching partials, Jarvis may bring a window forward. If physical input is enabled it may also move to a button in the active window before approval. Ordinary gestures require confirmation.">Dopo due riconoscimenti coerenti Jarvis può portare avanti una finestra. Con il mouse reale può anche cercare il pulsante nella finestra attiva e raggiungerlo prima del tuo OK. Per i gesti ordinari serve la tua conferma.</span></p>
+ </details>
+ <button id="start" disabled><span data-en="Start session">Avvia sessione</span> <span aria-hidden="true">→</span></button>
+ <div id="try">
+  <div><h2><span data-en="Try without a model">Prova senza modello</span></h2><p class="note"><span data-en="Windows health, memory and drives. Read-only.">Stato di Windows, memoria e dischi. Solo lettura.</span></p></div>
+  <button id="check" disabled><span data-en="Check this PC">Controlla il PC</span></button>
+ </div>
+ <p id="result" role="status" hidden></p>
 </section>
 <section id="work" hidden>
- <div class="tools"><button id="screen">Condividi schermo</button><button id="stop" class="danger">Stop</button></div>
+ <div class="tools"><button id="screen"><span data-en="Share screen">Condividi schermo</span></button><button id="stop" class="danger">Stop</button></div>
  <p id="signals"></p>
  <p id="statoMotoreC" class="note" role="status" hidden></p>
  <div id="rapidoArea" hidden>
-  <label><input type="checkbox" id="rapidoLive"> Clic rapido per pagine, zoom e riproduzione</label>
-  <p class="note" role="status" id="statoRapido">Clic rapido spento.</p>
+  <label><input type="checkbox" id="rapidoLive"> <span data-en="Quick clicks for pages, zoom and playback">Clic rapido per pagine, zoom e riproduzione</span></label>
+  <p class="note" role="status" id="statoRapido"><span data-en="Quick clicks off.">Clic rapido spento.</span></p>
  </div>
  <p id="audio"></p>
- <div id="turn" hidden><span>Richiesta</span><p id="request"></p></div>
+ <div id="turn" hidden><span><span data-en="Request">Richiesta</span></span><p id="request"></p></div>
  <p id="partial"></p>
  <div id="decision" hidden>
-  <h2>Confermi questo passaggio?</h2>
+  <h2><span data-en="Allow this step?">Confermi questo passaggio?</span></h2>
   <p id="action"></p><img id="puntoVisivo" hidden alt="Verifica il punto cerchiato prima di autorizzare il clic">
-  <div class="tools"><button id="cancel">Annulla</button><button class="gold" id="approve">Approva una volta</button></div>
+  <div class="tools"><button id="cancel"><span data-en="Cancel">Annulla</span></button><button class="gold" id="approve"><span data-en="Allow once">Approva una volta</span></button></div>
  </div>
  <form id="ask">
-   <label for="goal">Chiedi a Jarvis</label>
-  <label id="dialogoCMode" hidden><input type="checkbox" id="soloC"> Testo digitato solo per conversare, senza azioni sul PC</label>
+   <label for="goal"><span data-en="Ask Jarvis">Chiedi a Jarvis</span></label>
+  <label id="dialogoCMode" hidden><input type="checkbox" id="soloC"> <span data-en="Chat only for typed messages. No PC actions.">Testo digitato solo per conversare, senza azioni sul PC</span></label>
    <div class="composer"><input id="goal" type="text" maxlength="430" autocomplete="off" placeholder="Cosa vuoi fare sul PC?" required>
    <button id="send" class="gold" aria-label="Invia">↑</button></div>
  </form>
- <div class="tools"><button id="cut">Interrompi attività</button><span id="keyboard">Esc ferma la sessione in Jarvis.</span></div>
+ <div class="tools"><button id="cut"><span data-en="Cancel task">Interrompi attività</span></button><span id="keyboard"><span data-en="Press Esc in Jarvis to end the session.">Esc ferma la sessione in Jarvis.</span></span></div>
 </section>
 <section class="status">
- <h2 id="heading">Stato</h2>
- <p role="status" id="status">Collegamento alla sessione locale…</p>
+ <h2 id="heading"><span data-en="Status">Stato</span></h2>
+ <p role="status" id="status"><span data-en="Connecting to your local session…">Collegamento alla sessione locale…</span></p>
 </section>
-<details><summary>Attività di questa sessione</summary><ol id="steps"></ol></details>
-<footer>La condivisione dello schermo è facoltativa. Chiudi la scheda per uscire.</footer>
+<details><summary><span data-en="Session activity">Attività di questa sessione</span></summary><ol id="steps"></ol></details>
+<footer><span data-en="Screen sharing is optional. Close this tab to quit.">La condivisione dello schermo è facoltativa. Chiudi la scheda per uscire.</span></footer>
 </main>
 <script src="/uscita_locale.js"></script><script src="/voce_portatile.js"></script><script src="/app.js"></script>
 </body></html>

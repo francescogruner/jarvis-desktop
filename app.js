@@ -1,17 +1,35 @@
 "use strict";
 const $=id=>document.getElementById(id)
+const ui=(it,en)=>$("lang").value==="en"?en:it
 const credential=location.hash.slice(1)
 history.replaceState(null,"","/")
 const socket=new WebSocket("ws://"+location.host+"/session")
 let epoch=0,active=false,approval=null,voice=null,prevSpeaking=false
 let out=null,spoken="",pc=null,audio=null,channel=null,mic=null,liveTurn=null,delegation=null,expires=0
 let video=null,shareEpoch=0,interval=0,pending=false,prior=null,count=0
-let statoC="assente"
+let statoC="assente",hasVosk=true
 const usaC=()=>!cloud()&&statoC==="pronto"&&$("motoreC").checked
 const conSupporto=()=>usaC()&&$("supportoC").checked
 const cloud=()=>document.querySelector("input[name=backend]:checked").value==="openai"
 const tx=(k,fields={})=>{if(socket.readyState===1)socket.send(JSON.stringify({k,...fields}))}
-const status=(text,heading="Stato")=>{$("heading").textContent=heading;$("status").textContent=text}
+const status=(text,heading=ui("Stato","Status"))=>{$("heading").textContent=heading;$("status").textContent=text}
+function translateSetup(){
+  document.documentElement.lang=$("lang").value
+  for(const node of document.querySelectorAll("[data-en]")){
+    node.dataset.it??=node.textContent
+    node.textContent=ui(node.dataset.it,node.dataset.en)
+  }
+  $("send").setAttribute("aria-label",ui("Invia","Send"))
+  $("puntoVisivo").alt=ui("Verifica il punto cerchiato prima di autorizzare il clic","Check the circled target before allowing the click")
+  $("badge").textContent=ui("In attesa","Idle")
+  $("result").hidden=true
+  promptMode()
+}
+function refresh(){
+  $("refresh").disabled=$("check").disabled=$("start").disabled=true
+  status(ui("Controllo il server locale…","Looking for local models…"))
+  tx("models")
+}
 function hideApproval(){
   $('puntoVisivo').hidden=true;$('puntoVisivo').removeAttribute("src")
   approval=null;$("decision").hidden=true;$("action").textContent=""
@@ -22,7 +40,7 @@ function statoRapido(){
   $("rapido").disabled=cloud()
   $("rapidoArea").hidden=!locale
   $("rapidoLive").checked=$("rapido").checked
-  $("statoRapido").textContent=locale&&$("rapido").checked?"Condividi Schermo intero per attivare il clic rapido.":"Clic rapido spento."
+  $("statoRapido").textContent=locale&&$("rapido").checked?ui("Condividi Schermo intero per attivare il clic rapido.","Share your entire screen to enable quick clicks."):ui("Clic rapido spento.","Quick clicks off.")
 }
 $("drive").onchange=$("rapido").onchange=statoRapido
 $("rapidoLive").onchange=()=>{
@@ -37,18 +55,21 @@ $("motoreC").onchange=()=>{
 $("supportoC").onchange=promptMode
 $("soloC").onchange=()=>{
   if(active)cut()
-  $("goal").placeholder=$("soloC").checked?"Cosa vuoi chiedermi?":"Cosa vuoi fare sul PC?"
+  $("goal").placeholder=$("soloC").checked?ui("Cosa vuoi chiedermi?","What would you like to ask?"):ui("Cosa vuoi fare sul PC?","What would you like to do on your PC?")
 }
 function promptMode(){
   statoRapido()
   $("consents").hidden=!cloud();$("modelRow").hidden=cloud()||(usaC()&&!conSupporto())
   $("motoreCRow").hidden=cloud()||statoC!=="pronto"
   $("supportoCRow").hidden=!usaC()
-  $("modelLabel").textContent=usaC()?"Modello locale di supporto":"Modello locale"
-  $("engine").textContent=cloud()?"API OpenAI a pagamento. Servono la chiave nel processo locale e l’accesso ai modelli scelti. La voce usa GPT-Live per un massimo di 5 minuti per sessione.":"Usa un modello sul PC tramite Ollama o LM Studio. Per parlare serve anche Vosk."
-  if(usaC())$("engine").textContent="Motore C sul PC. ChatML, 512 token totali e fino a 96 per risposta. Per la voce serve anche Vosk."
-  else if(!cloud()&&statoC==="invalido")$("engine").textContent+=" Controlla i percorsi JARVIS_ENGINE e JARVIS_GGUF per attivare il motore C."
-  $("voiceLabel").textContent=cloud()?"Invia il microfono a GPT-Live e attiva la voce a pagamento":"Usa la voce italiana offline"
+  $("modelLabel").textContent=usaC()?ui("Modello locale di supporto","Local fallback model"):ui("Modello locale","Local model")
+  $("engine").textContent=cloud()?ui("API OpenAI a pagamento. Servono la chiave nel processo locale e l’accesso ai modelli scelti. La voce usa GPT-Live per un massimo di 5 minuti per sessione.","Paid OpenAI API. Set your key in the local process and check model access. GPT-Live voice sessions last up to five minutes."):ui("Avvia un modello in Ollama sul PC o configura LM Studio. Per la voce locale servono Vosk e il modello italiano.","Start a model in Ollama on this PC or configure LM Studio. Offline speech requires Vosk and an Italian speech model.")
+  if(usaC())$("engine").textContent=ui("Motore C sul PC. ChatML, 512 token totali e fino a 96 per risposta. Per la voce serve anche Vosk.","Local C engine. ChatML, 512 tokens total, up to 96 per answer. Offline speech requires Vosk.")
+  else if(!cloud()&&statoC==="invalido")$("engine").textContent+=ui(" Controlla i percorsi JARVIS_ENGINE e JARVIS_GGUF per attivare il motore C."," Check JARVIS_ENGINE and JARVIS_GGUF to enable the C engine.")
+  $("voice").disabled=!cloud()&&!hasVosk
+  if($("voice").disabled)$("voice").checked=false
+  $("voiceLabel").textContent=cloud()?ui("Invia il microfono a GPT-Live e attiva la voce a pagamento","Send microphone audio to GPT-Live and enable paid voice"):ui("Usa la voce italiana offline","Use offline Italian speech")
+  if($("voice").disabled)$("voiceLabel").textContent=ui("Per la voce offline usa la versione da sorgente con Vosk.","For offline speech, use the source setup with Vosk.")
   $("duplexRow").hidden=$("duplexNote").hidden=cloud()||!$("voice").checked
   if($("duplexRow").hidden)$("duplex").checked=false
   $("nativeRow").hidden=$("duplexNote").hidden=!$("duplex").checked
@@ -65,7 +86,7 @@ function endScreen(){
   if(video?.srcObject)video.srcObject.getTracks().forEach(t=>t.stop())
   if(video)video.srcObject=null
   video=prior=null;pending=false;count=0
-  $("screen").textContent="Condividi schermo";$("signals").textContent="Schermo spento"
+  $("screen").textContent=ui("Condividi schermo","Share screen");$("signals").textContent=ui("Schermo spento","Screen sharing off")
   tx("video",{on:false})
 }
 function frame(){
@@ -101,16 +122,16 @@ $("screen").onclick=async()=>{
     video=document.createElement("video");video.muted=true;video.srcObject=stream
     const track=stream.getVideoTracks()[0]
     track.onended=()=>{if(serial===shareEpoch){endScreen();hideApproval()}}
-    track.onmute=()=>{if(serial===shareEpoch){endScreen();hideApproval();status('Condivisione sospesa. Per riprendere scegli di nuovo il monitor.')}}
+    track.onmute=()=>{if(serial===shareEpoch){endScreen();hideApproval();status(ui("Condivisione sospesa. Per riprendere scegli di nuovo il monitor.","Sharing paused. Select your monitor again to resume."))}}
     await video.play()
     if(serial!==shareEpoch||!active)return
-    $("screen").textContent="Interrompi schermo"
-    $("signals").textContent="Schermo attivo"
+    $("screen").textContent=ui("Interrompi schermo","Stop sharing")
+    $("signals").textContent=ui("Schermo attivo","Sharing screen")
     const desktop=track.getSettings?.().displaySurface==="monitor"&&track.readyState==="live"&&track.enabled&&!track.muted
     tx("video",{on:true,desktop,rapido:!cloud()&&$("drive").checked&&$("rapido").checked});interval=setInterval(frame,250);frame()
   }catch{
     stream?.getTracks().forEach(t=>t.stop())
-    if(serial===shareEpoch){endScreen();status("Schermo non condiviso.")}
+    if(serial===shareEpoch){endScreen();status(ui("Schermo non condiviso.","Screen sharing is off."))}
   }
 }
 function silence(){
@@ -119,8 +140,12 @@ function silence(){
 function cut(){
   silence();tx("interrupt");$("partial").textContent=""
 }
-function shutdown(msg="Sessione chiusa."){
+function shutdown(msg=ui("Sessione chiusa.","Session ended.")){
   active=false;epoch++;clearTimeout(expires)
+  $("lang").disabled=false
+  $("refresh").disabled=$("check").disabled=socket.readyState!==1
+  $("result").hidden=true
+  $("rapido").checked=false
   $("indipendente").checked=true
   silence();out?.close();out=null;endScreen();voice?.stop();voice=null;prevSpeaking=false
   if(channel?.readyState==="open")channel.send(JSON.stringify({type:"session.close"}))
@@ -132,7 +157,7 @@ function shutdown(msg="Sessione chiusa."){
   $("work").hidden=true;$("setup").hidden=false;$("start").disabled=socket.readyState!==1
   $("turn").hidden=true
   for(const id of ["partial","request","audio"])$(id).textContent=""
-  $("goal").value="";$("badge").textContent="Spento"
+  $("goal").value="";$("badge").textContent=ui("Spento","Off")
   for(const id of ["voice","early","consent","images","drive","motoreC","supportoC"])$(id).checked=false
   promptMode();status(msg)
 }
@@ -193,7 +218,7 @@ async function live(id){
   if(!active||id!==epoch){stream.getTracks().forEach(t=>t.stop());return}
   mic=stream;const track=stream.getAudioTracks()[0]
   const link=pc=new RTCPeerConnection()
-  function fail(){if(epoch===id)shutdown("La voce OpenAI si è interrotta. Sessione chiusa.")}
+  function fail(){if(epoch===id)shutdown(ui("La voce OpenAI si è interrotta. Sessione chiusa.","OpenAI voice disconnected. Session ended."))}
   track.onended=fail
   link.onconnectionstatechange=()=>{if(["failed","closed","disconnected"].includes(link.connectionState))fail()}
   audio=new Audio();link.addTrack(track,stream)
@@ -204,7 +229,7 @@ async function live(id){
   const streamTurn=liveTurn=new LiveTurn({
     interrupt(){delegation=null;hideApproval();tx("interrupt");$("partial").textContent=""},
     partial(text){$("partial").textContent=text;tx("part",{text})},
-    tooLong(){shutdown("Frase troppo lunga. Ripeti in modo più breve.")},
+    tooLong(){shutdown(ui("Frase troppo lunga. Ripeti in modo più breve.","Please use a shorter request."))},
     ack(key){dc.send(JSON.stringify({type:"session.thinking.append",event_id:crypto.randomUUID(),delegation_id:key,content:""}))},
     execute(text,key){if(active&&id===epoch){delegation=key;tx("goal",{text,spoken:true})}}
   })
@@ -214,14 +239,14 @@ async function live(id){
     try{d=JSON.parse(data)}catch{return}
     if(!d||typeof d.type!=="string")return
     if(d.type==="session.started"){
-      started=true;$("audio").textContent="Microfono e voce OpenAI attivi"
+      started=true;$("audio").textContent=ui("Microfono e voce OpenAI attivi","Microphone and OpenAI voice on")
     }else if(started&&d.type==="session.input_transcript.delta"){
       streamTurn.delta(d.delta)
     }else if(started&&d.type==="session.delegation.created"&&d.delegation?.target==="client"){
       streamTurn.delegate(d.delegation.id)
     }else if(["error","session.error","session.closed"].includes(d.type))fail()
   }
-  expires=setTimeout(()=>{if(epoch===id)shutdown("Raggiunto il limite di cinque minuti di voce.")},300000)
+  expires=setTimeout(()=>{if(epoch===id)shutdown(ui("Raggiunto il limite di cinque minuti di voce.","Five-minute voice limit reached."))},300000)
   await link.setLocalDescription(await link.createOffer())
   if(link.iceGatheringState!=="complete")await new Promise(resolve=>{
     const timeout=setTimeout(resolve,5000)
@@ -242,25 +267,26 @@ async function local(id){
     socket.send(new Blob([new Uint8Array([1]),buf]))
   },msg=>{if(epoch===id)$("audio").textContent=msg},()=>{if(id===epoch)cut()},{semanticBargeIn:true,onLost:reason=>{if(id===epoch)shutdown(reason)}})
   if(!await instance.start()&&id===epoch){
-    shutdown($("audio").textContent||"Non riesco ad avviare il microfono.")
+    shutdown($("audio").textContent||ui("Non riesco ad avviare il microfono.","Cannot start the microphone."))
     return
   }
   if(epoch!==id)instance.stop()
 }
 $("start").onclick=()=>{
-  if(cloud()&&!$("consent").checked){status("Conferma i costi e i dati inviati oppure seleziona Locale.");return}
+  if(cloud()&&!$("consent").checked){status(ui("Conferma i costi e i dati inviati oppure seleziona Locale.","Confirm costs and data sharing or choose Local."));return}
+  $("lang").disabled=true
   $("start").disabled=true;$("setup").hidden=true;$("work").hidden=false
   $("screen").disabled=cloud()?!$("images").checked:usaC()&&!conSupporto()
   $("dialogoCMode").hidden=!usaC()
   $("soloC").checked=usaC()&&!conSupporto()
-  $("goal").placeholder=$("soloC").checked?"Cosa vuoi chiedermi?":"Cosa vuoi fare sul PC?"
+  $("goal").placeholder=$("soloC").checked?ui("Cosa vuoi chiedermi?","What would you like to ask?"):ui("Cosa vuoi fare sul PC?","What would you like to do on your PC?")
   $("statoMotoreC").hidden=!usaC()
-  $("statoMotoreC").textContent=conSupporto()?"C per il testo. Supporto locale autorizzato.":"Solo motore C. Nessuna immagine."
-  $("signals").textContent=$("screen").disabled?"Immagini escluse da questa sessione":"Schermo spento"
-  $("audio").textContent=$("voice").checked?"Avvio voce…":"Microfono spento"
-  $("keyboard").textContent="Esc ferma la sessione in Jarvis."
-  status("Preparo il modello…")
-  tx("start",{motoreC:usaC(),supporto:conSupporto(),mode:cloud()?"openai":"locale",model:$("model").value,consent:$("consent").checked,images:$("images").checked,voice:$("voice").checked,early:$("early").checked,drive:$("drive").checked,indipendente:$("indipendente").checked,duplex:$("duplex").checked,haru:$("duplex").checked&&$("native").value==="haru"})
+  $("statoMotoreC").textContent=conSupporto()?ui("C per il testo. Supporto locale autorizzato.","C engine for text. Local fallback allowed."):ui("Solo motore C. Nessuna immagine.","C engine only. Images off.")
+  $("signals").textContent=$("screen").disabled?ui("Immagini escluse da questa sessione","Images off for this session"):ui("Schermo spento","Screen sharing off")
+  $("audio").textContent=$("voice").checked?ui("Avvio voce…","Starting voice…"):ui("Microfono spento","Microphone off")
+  $("keyboard").textContent=ui("Esc ferma la sessione in Jarvis.","Press Esc in Jarvis to end the session.")
+  status(ui("Preparo il modello…","Preparing the model…"))
+  tx("start",{lang:$("lang").value,motoreC:usaC(),supporto:conSupporto(),mode:cloud()?"openai":"locale",model:$("model").value,consent:$("consent").checked,images:$("images").checked,voice:$("voice").checked,early:$("early").checked,drive:$("drive").checked,indipendente:$("indipendente").checked,duplex:$("duplex").checked,haru:$("duplex").checked&&$("native").value==="haru"})
 }
 $("stop").onclick=()=>shutdown()
 $("cut").onclick=$("cancel").onclick=cut
@@ -273,31 +299,57 @@ $("ask").onsubmit=e=>{
 }
 window.addEventListener("keydown",e=>{if(e.key==="Escape"){e.preventDefault();shutdown()}})
 window.addEventListener("pagehide",()=>{shutdown();socket.close()})
+$("refresh").onclick=refresh
+$("lang").onchange=()=>{
+  translateSetup()
+  if(socket.readyState===1)refresh()
+}
+$("check").onclick=()=>{
+  $("result").hidden=false
+  $("result").textContent=ui("Controllo in corso…","Checking this PC…")
+  $("check").disabled=$("lang").disabled=$("refresh").disabled=$("start").disabled=true
+  tx("checkup",{lang:$("lang").value})
+}
+if(document.documentElement){
+  $("lang").value=navigator.language.toLowerCase().startsWith("it")?"it":"en"
+  translateSetup()
+}
 socket.onopen=()=>socket.send(credential)
-socket.onclose=()=>shutdown("Connessione chiusa. Riavvia Jarvis per una nuova sessione.")
+socket.onclose=()=>shutdown(ui("Connessione chiusa. Riavvia Jarvis per una nuova sessione.","Connection closed. Reopen Jarvis to start a new session."))
 socket.onmessage=({data})=>{
   const d=JSON.parse(data),k=d.k,msg=d.msg||""
-  if(k==="hello"){tx("models");status("Controllo il server locale…");return}
+  if(k==="hello"){tx("models");status(ui("Controllo il server locale…","Looking for local models…"));return}
+  if(k==="checkup"&&!active){
+    $("check").disabled=$("lang").disabled=$("refresh").disabled=$("start").disabled=false
+    $("result").textContent=msg
+    return
+  }
   if(k==="models"){
+    $("refresh").disabled=$("check").disabled=false
+    hasVosk=d.vosk!==false
     statoC=d.motoreC||"assente";promptMode()
-    const box=$("model")
+    const box=$("model"),selected=box.value
     box.replaceChildren()
     const names=d.names.slice()
     if(d.default&&!names.includes(d.default))names.unshift(d.default)
-    if(!names.length)box.append(new Option("qwen3-vl:4b (predefinito)",""))
+    if(!names.length)box.append(new Option(ui("qwen3-vl:4b (predefinito)","qwen3-vl:4b (default)"),""))
     names.forEach(id=>box.append(new Option(id,id)))
-    if(d.default)box.value=d.default
+    if(selected&&names.includes(selected))box.value=selected
+    else if(d.default)box.value=d.default
     $("start").disabled=false
-    status(statoC==="pronto"?"Motore C disponibile nelle opzioni locali.":d.names.length?"Scegli un modello con visione se vuoi condividere lo schermo.":"Server locale non rilevato. Puoi avviarlo prima della prima richiesta o usare OpenAI.")
+    status(statoC==="pronto"?ui("Motore C disponibile nelle opzioni locali.","C engine available in local settings."):d.names.length?ui("Scegli un modello con visione se vuoi condividere lo schermo.","Choose a vision model for screen sharing."):ui("Nessun modello rilevato. Avvia il server locale e aggiorna i modelli. Puoi già provare il controllo del PC.","No models detected. Start your local server, then refresh models. You can already try the PC check."))
     return
   }
-  if(k==="fatal"){shutdown(msg);return}
+  if(k==="fatal"){
+    shutdown(msg.startsWith("Configurazione non valida.")?ui(msg,"Invalid configuration. Check your model settings and API access."):msg)
+    return
+  }
   if(k==="ready"){
     if($("work").hidden)return
     active=true
-    $("badge").textContent=(cloud()?"OpenAI · ":"Locale · ")+msg+($("drive").checked?($("indipendente").checked?" · Puntatore Jarvis":" · Mouse"):"")
-    statoRapido();status(usaC()?"Il modello C si carica alla prima richiesta. Controlla se il testo è in modalità solo conversazione.":"Scrivi un obiettivo. Condividi il monitor per usare la navigazione rapida in locale.")
-    if(cloud()&&$("voice").checked)live(epoch).catch(()=>shutdown("Avvio voce non riuscito."))
+    $("badge").textContent=(cloud()?"OpenAI · ":ui("Locale · ","Local · "))+msg+($("drive").checked?($("indipendente").checked?ui(" · Puntatore Jarvis"," · Jarvis pointer"):" · Mouse"):"")
+    statoRapido();status(usaC()?ui("Il modello C si carica alla prima richiesta. Controlla se il testo è in modalità solo conversazione.","The C model loads on the first request. Check the chat-only setting before typing."):ui("Scrivi un obiettivo. Condividi il monitor per usare la navigazione rapida in locale.","Type a goal. To run a read-only PC check, type “system check”."))
+    if(cloud()&&$("voice").checked)live(epoch).catch(()=>shutdown(ui("Avvio voce non riuscito.","Could not start voice.")))
     $("goal").focus();return
   }
   if(!active)return
@@ -306,10 +358,13 @@ socket.onmessage=({data})=>{
     if(video&&$("rapidoLive").checked&&!cloud()&&$("drive").checked)$("statoRapido").textContent=msg
     return
   }
-  if(k==="hotkey"){$("keyboard").textContent=msg;return}
+  if(k==="hotkey"){
+    $("keyboard").textContent=ui(msg,msg.replace(" da qualsiasi app. Esc in Jarvis."," from any app. Esc in Jarvis.").replace("Scorciatoia globale occupata. Usa Esc in Jarvis.","Global shortcut unavailable. Press Esc in Jarvis."))
+    return
+  }
   if(k==="emergency"){shutdown(msg);return}
-  if(k==="answer"){pc?.setRemoteDescription({type:"answer",sdp:d.sdp}).catch(()=>shutdown("Voce non disponibile."));return}
-  if(k==="mic"){local(epoch).catch(()=>shutdown("Microfono non disponibile."));return}
+  if(k==="answer"){pc?.setRemoteDescription({type:"answer",sdp:d.sdp}).catch(()=>shutdown(ui("Voce non disponibile.","Voice unavailable.")));return}
+  if(k==="mic"){local(epoch).catch(()=>shutdown(ui("Microfono non disponibile.","Microphone unavailable.")));return}
   if(k==="duplexErrore"||k==="erroreVoce"){shutdown(msg);return}
   if(k==="pcmLocale"){out?.add(d.b);return}
   if(k==="tagliaAudio"){out?.clear();return}
@@ -325,11 +380,11 @@ socket.onmessage=({data})=>{
     $("turn").hidden=false;$("request").textContent=msg;$("partial").textContent="";return
   }
   if(k==="resetDialogo"){voice?.quiet();out?.clear();hideApproval();$("partial").textContent="";status(msg);return}
-  if(k==="frame"){if(video)$("signals").textContent="Schermo attivo · "+msg+" fotogrammi sul PC";return}
+  if(k==="frame"){if(video)$("signals").textContent=ui("Schermo attivo · ","Sharing screen · ")+msg+ui(" fotogrammi sul PC"," frames on this PC");return}
   if(k==="parziale"){$("partial").textContent=msg;return}
   if(k==="goal"){
     hideApproval();$("turn").hidden=false;$("request").textContent=msg;$("partial").textContent=""
-    status("Verifico la richiesta…");return
+    status(ui("Verifico la richiesta…","Checking your request…"));return
   }
   if(k==="reset"){voice?.quiet();out?.clear();hideApproval();$("partial").textContent="";status(msg);return}
   if(k==="propostaPC"){
@@ -337,12 +392,12 @@ socket.onmessage=({data})=>{
     punto.hidden=!d.preview
     if(d.preview)punto.src='data:image/jpeg;base64,'+d.preview
     approval=d.token;$("action").textContent=msg;$("decision").hidden=false
-    $("cancel").focus();status("In attesa della tua scelta.")
+    $("cancel").focus();status(ui("In attesa della tua scelta.","Review the action before continuing."))
     report("C’è una proposta da verificare sul PC. Attendo la conferma.",false)
     return
   }
   if(["passoPC","errorePC","finePC","anticipo"].includes(k)){
-    hideApproval();status(msg,k==="finePC"?"Risultato":k==="errorePC"?(msg.endsWith('?')?'Ho una domanda':'Attività interrotta'):"Attività")
+    hideApproval();status(msg,k==="finePC"?ui("Risultato","Result"):k==="errorePC"?(msg.endsWith('?')?ui("Ho una domanda","Question"):ui("Attività interrotta","Task stopped")):ui("Attività","Activity"))
     const row=document.createElement("li");row.textContent=msg;$("steps").prepend(row)
     if($("steps").children.length>24)$("steps").lastElementChild.remove()
     if(k==="finePC"){if(!out)voice?.speak(msg);report("Il risultato è disponibile sul PC.")}

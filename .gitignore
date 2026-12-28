@@ -20,3 +20,6 @@ prove/
 *.key
 *.pem
 *.json
+/dist/
+!docs/setup-en.png
+!docs/two-monitors.png

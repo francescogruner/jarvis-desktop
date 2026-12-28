@@ -173,3 +173,38 @@ def _testo(dati):
 async def riepilogo() -> str:
     """Sintesi italiana per voce e schermo. Non esegue scansioni o riparazioni."""
     return _testo(await raccogli())
+
+
+def summary_en(data):
+    """Format only fields validated by _normalizza, without a model call."""
+    lines = []
+    missing = []
+    if data['cpu_pct'] is not None:
+        lines.append(f"CPU usage {data['cpu_pct']:g}%.")
+    else:
+        missing.append("CPU")
+    if data['ram_pct'] is not None:
+        lines.append(f"Memory usage {data['ram_pct']:g}%, {data['ram_disponibile_gib']:g} GiB available of {data['ram_totale_gib']:g}.")
+    else:
+        missing.append("memory")
+    for v in sorted(data['volumi'], key=lambda x: x['percentuale_libera'])[:6]:
+        lines.append(f"Drive {v['unita'][0]} has {v['gib_liberi']:g} GiB free of {v['gib_totali']:g}.")
+    if not data['volumi']:
+        missing.append("storage")
+    if len(data['volumi']) > 6:
+        lines.append("Showing the six drives with the lowest percentage of free space.")
+    for key, label in [('avvio', 'Last boot'), ('definizioni', 'Defender signatures'),
+                       ('ultimo_aggiornamento_registrato', 'Last recorded Windows update')]:
+        if data[key]:
+            lines.append(f"{label} · {data[key].replace('T', ' ')}")
+        else:
+            missing.append(label.lower())
+    if data['defender_tempo_reale'] is not None:
+        lines.append("Defender real-time protection is " + ("on." if data['defender_tempo_reale'] else "off."))
+    else:
+        missing.append("Defender protection")
+    if missing:
+        lines.append("Unavailable · " + ", ".join(missing) + ".")
+    if data['timeout']:
+        lines.append("The check timed out.")
+    return '\n'.join(lines)[:1200]

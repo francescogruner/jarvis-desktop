@@ -611,6 +611,50 @@ class DesktopBridge {
   if(r.op!="act")throw new InvalidOperationException();
   return Act(w0,r,items,null);
  }
+ // Il proxy UIA WinForms può attivare una finestra durante SetValue o Invoke.
+ // Solo per controlli nativi già autorizzati di una finestra non in primo piano.
+ // Dopo un invio, neppure un timeout autorizza un secondo gesto.
+ [DllImport("user32.dll",EntryPoint="GetWindowLongW",ExactSpelling=true)]
+ static extern int StileWinForms(IntPtr h,int index);
+ [DllImport("user32.dll",EntryPoint="SendMessageTimeoutW",CharSet=CharSet.Unicode,ExactSpelling=true)]
+ static extern IntPtr MessaggioWinForms(IntPtr h,uint msg,UIntPtr wp,string value,uint flags,uint timeout,out UIntPtr result);
+ static bool AzioneWinForms(Window w,Req req,Item x,Gesture guard){
+  var prima=ActiveRoot();
+  if(prima==w.h)return false;
+  bool scrivi=x.kind=="scrivi";
+  if(!scrivi&&x.kind!="premi")return false;
+  var child=new IntPtr(x.el.Current.NativeWindowHandle);
+  if(child==IntPtr.Zero||child==w.h)return false;
+  var cls=new StringBuilder(160);
+  if(GetClassName(child,cls,cls.Capacity)==0)return false;
+  var nome=cls.ToString();
+  if(!Regex.IsMatch(nome,scrivi?@"^WindowsForms\d+\.EDIT\..+$":@"^WindowsForms\d+\.BUTTON\..+$",RegexOptions.IgnoreCase))return false;
+  if(x.el.Current.ControlType!=(scrivi?ControlType.Edit:ControlType.Button))return false;
+  uint pid;
+  Require(IsChild(w.h,child)&&GetAncestor(child,2)==w.h&&GetWindowThreadProcessId(child,out pid)!=0&&pid==w.pid);
+  Require(!IsIconic(w.h)&&IsWindowEnabled(w.h)&&IsWindowEnabled(child)&&IsWindowVisible(child));
+  int style=StileWinForms(child,-16);
+  Require((style&0x40000000)!=0); // WS_CHILD
+  const uint flags=0x23; // SMTO_BLOCK | SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT
+  UIntPtr result;
+  if(scrivi){
+   var field=(ValuePattern)x.pattern;
+   Require((style&0x820)==0&&!field.Current.IsReadOnly); // ES_PASSWORD e ES_READONLY
+   Require(MessaggioWinForms(child,0x000E,UIntPtr.Zero,null,flags,550,out result)!=IntPtr.Zero&&result==UIntPtr.Zero);
+   Require(field.Current.Value=="");
+  }
+  var current=x.el.Current;
+  Require(current.NativeWindowHandle==child.ToInt32()&&current.ProcessId==w.pid&&current.IsEnabled&&
+          !current.IsPassword&&!current.IsOffscreen&&Clean(current.Name)==x.name&&
+          Inspect(w.h,req.restrictPid).key==req.win&&ActiveRoot()==prima);
+  Require(GetWindowThreadProcessId(child,out pid)!=0&&pid==w.pid&&GetAncestor(child,2)==w.h&&StileWinForms(child,-16)==style);
+  if(guard!=null)guard.Guard(false);
+  CheckInput(req);
+  // WM_SETTEXT oppure BM_CLICK esclusivamente sul controllo selezionato.
+  Require(MessaggioWinForms(child,scrivi?0x000Cu:0x00F5u,UIntPtr.Zero,scrivi?req.text:null,flags,750,out result)!=IntPtr.Zero);
+  if(scrivi)Require(result!=UIntPtr.Zero);
+  return true;
+ }
  static object Act(Window w0,Req r,List<Item> items,Gesture guard){
   var x=items.Single(i=>i.id==r.id);
   if(Inspect(w0.h,r.restrictPid).key!=r.win||x.el.Current.IsOffscreen||!x.el.Current.IsEnabled||x.el.Current.IsPassword)throw new Exception();
@@ -622,9 +666,10 @@ class DesktopBridge {
     var field=(ValuePattern)x.pattern;
     if(field.Current.Value!="")throw new Exception();
     if(guard!=null)guard.Guard(false);
-    field.SetValue(r.text);return new{ok=field.Current.Value==r.text};
+    if(!AzioneWinForms(w0,r,x,guard))field.SetValue(r.text);
+    return new{ok=field.Current.Value==r.text};
    case "seleziona":((SelectionItemPattern)x.pattern).Select();break;
-   case "premi":((InvokePattern)x.pattern).Invoke();break;
+   case "premi":if(!AzioneWinForms(w0,r,x,guard))((InvokePattern)x.pattern).Invoke();break;
    case "commuta":((TogglePattern)x.pattern).Toggle();break;
    case "espandi":((ExpandCollapsePattern)x.pattern).Expand();break;
    case "su":case "giù":((ScrollPattern)x.pattern).Scroll(ScrollAmount.NoAmount,x.kind=="su"?ScrollAmount.LargeDecrement:ScrollAmount.LargeIncrement);break;
