@@ -667,7 +667,15 @@ class DesktopBridge {
     if(field.Current.Value!="")throw new Exception();
     if(guard!=null)guard.Guard(false);
     if(!AzioneWinForms(w0,r,x,guard))field.SetValue(r.text);
-    return new{ok=field.Current.Value==r.text};
+    // Chromium can acknowledge SetValue before its accessibility tree has caught up.
+    // Poll only the same field. Never repeat the write or accept a different value.
+    var sinceWrite=Stopwatch.StartNew();
+    for(;;){
+     var observed=field.Current.Value;
+     if(observed==r.text)return new{ok=true};
+     if(observed!=""||sinceWrite.ElapsedMilliseconds>=350)return new{ok=false};
+     System.Threading.Thread.Sleep(20);
+    }
    case "seleziona":((SelectionItemPattern)x.pattern).Select();break;
    case "premi":if(!AzioneWinForms(w0,r,x,guard))((InvokePattern)x.pattern).Invoke();break;
    case "commuta":((TogglePattern)x.pattern).Toggle();break;

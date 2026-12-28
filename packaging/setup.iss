@@ -1,7 +1,7 @@
 #ifndef Payload
   #error Run packaging/build_windows.py
 #endif
-#define Version "0.1.0"
+#define Version "0.1.1"
 [Setup]
 AppId={{2308E1C0-61D7-46DD-BE49-A9552E07F928}
 AppName=Jarvis Desktop

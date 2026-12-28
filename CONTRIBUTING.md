@@ -26,4 +26,18 @@ For a real accessibility test on Windows, build the test form and run the restri
 .\.venv\Scripts\python.exe -B -c "import asyncio, test_agente_pc as t; asyncio.run(t.laboratorio())"
 ~~~
 
+### Optional Chrome regression test
+
+On Windows with Google Chrome installed, this check opens a temporary browser profile and an offline page. The native bridge is restricted to that browser process. The test verifies a single input event, the displayed value, exclusion of the filled field and a button click. Playwright is a test dependency only.
+
+~~~powershell
+.\.venv\Scripts\python.exe -m pip install playwright
+$env:JARVIS_TEST_CHROME = '1'
+try {
+    .\.venv\Scripts\python.exe -B -m unittest -v test_input_windows.ChromeAccessibility
+} finally {
+    Remove-Item Env:\JARVIS_TEST_CHROME
+}
+~~~
+
 For code changes, preserve explicit consent, loopback-only sessions, the emergency stop and target verification. Include a regression test. Keep generated binaries and local configuration out of Git. By submitting original code you agree to license it under the project's MIT license. Include attribution for third-party work.

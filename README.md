@@ -1,14 +1,18 @@
 # Jarvis Desktop
 
-**Let a Windows assistant work in one window while you keep typing in another.** Jarvis can use accessible controls directly, with an optional visual pointer for tasks that need a screen. Start with the keyboard and a local model. You decide when to share a screen or use a paid API.
+**Control Windows apps with text or voice.** Jarvis can fill empty fields and press buttons through Windows accessibility. You choose the model, approve actions and decide when to share a screen.
 
-**[Download for Windows x64](https://github.com/francescogruner/jarvis-desktop/releases/latest/download/Jarvis-Desktop-Setup-x64.exe)** · [Release notes and checksums](https://github.com/francescogruner/jarvis-desktop/releases/latest) · [Watch the two-monitor test](https://github.com/francescogruner/jarvis-desktop/releases/download/v0.1.0/Jarvis-Desktop-demo.mp4) · [Italiano](README.it.md)
+**[Download for Windows x64](https://github.com/francescogruner/jarvis-desktop/releases/latest/download/Jarvis-Desktop-Setup-x64.exe)** · [Watch the 19-second recording](https://github.com/francescogruner/jarvis-desktop/releases/download/v0.1.1/Jarvis-Desktop-demo.mp4) · [Release notes and checksums](https://github.com/francescogruner/jarvis-desktop/releases/latest) · [Italiano](README.it.md)
 
 Experimental · MIT · English and Italian interface · Windows 10 (1809+) / 11 x64
 
-<a href="https://github.com/francescogruner/jarvis-desktop/releases/download/v0.1.0/Jarvis-Desktop-demo.mp4"><img src="docs/two-monitors.png" width="370" alt="Two live Windows test forms after typing Vento and Luna and pressing both buttons. Four actions, no focus change in 106 samples."></a>
+<a href="https://github.com/francescogruner/jarvis-desktop/releases/download/v0.1.1/Jarvis-Desktop-demo.mp4"><img src="docs/browser-demo.gif" width="864" alt="Two live Chrome windows swap places. Jarvis searches for Alps, selects an illustration, enters a headline and opens the story preview."></a>
 
-In our scripted test, the installed Windows bridge filled two empty fields and pressed two buttons on separate monitors. The original window kept keyboard focus in all **106 samples**. Both attempts to overwrite filled fields were rejected. This tests compatible WinForms controls. Other apps can take focus, and the video shows a slowed sequence of test windows rather than an autonomous model run.
+**Two Chrome windows, five actions.** The recording runs at normal speed on two local demo pages. A script arranges the windows and calls the Jarvis Windows bridge in a fixed order. The bridge enters the search term, clicks Search, picks a cover, fills the headline and opens the preview. The pages share the selected cover. No AI planner was used for this recording.
+
+In a [separate two-monitor test](docs/two-monitors.png) with WinForms controls, the original window retained keyboard focus in all 106 samples. Both overwrite attempts were rejected. Other apps can take focus.
+
+**Looking for the original voice project?** [Jarvis Voice Assistant (2025)](https://github.com/francescogruner/Jarvis-Voice-Assistant) has the Gemini and Ollama versions with Faster-Whisper and VibeVoice. Desktop is the Windows automation project.
 
 ## Try it without an AI account
 

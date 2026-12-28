@@ -184,6 +184,56 @@ def smoke(dest):
     print("OK eventi reali ricevuti una volta sul solo PID del laboratorio")
 
 
+
+@unittest.skipUnless(os.name == "nt" and os.getenv("JARVIS_TEST_CHROME") == "1",
+                     "Requires explicit opt-in, Chrome and Python Playwright")
+class ChromeAccessibility(unittest.TestCase):
+    def test_write_once_and_read_back(self):
+        from playwright.sync_api import sync_playwright
+
+        with tempfile.TemporaryDirectory() as d, sync_playwright() as pw:
+            dest = Path(d)
+            build(dest)
+            browser = pw.chromium.launch(channel="chrome", headless=False,
+                args=["--force-renderer-accessibility=complete", "--disable-background-networking"])
+            try:
+                session = browser.new_browser_cdp_session()
+                processes = session.send("SystemInfo.getProcessInfo")["processInfo"]
+                pid, = [proc["id"] for proc in processes if proc["type"] == "browser"]
+                page = browser.new_page()
+                page.route("**/*", lambda route: route.abort())
+                page.set_content("""<title>Bridge input test</title>
+                    <input aria-label="Headline" oninput="window.edits=(window.edits||0)+1">
+                    <button onclick="this.textContent='Done'">Preview</button>""")
+                deadline = time.monotonic() + 4
+                while True:
+                    rows = call(dest, pid, "list")["windows"]
+                    matches = [w for w in rows if w["title"].startswith("Bridge input test")]
+                    if matches or time.monotonic() >= deadline:
+                        break
+                    page.wait_for_timeout(50)
+                window, = matches
+                key = window["key"]
+
+                def controls():
+                    return call(dest, pid, "scan", win=key)["items"]
+
+                def invoke(kind, label, text=""):
+                    item, = [i for i in controls() if i["kind"] == kind and i["name"] == label]
+                    result = call(dest, pid, "act", win=key, id=item["id"], text=text)
+                    self.assertTrue(result.get("ok"), label)
+
+                invoke("scrivi", "Headline", "Alps")
+                self.assertEqual(page.locator("input").input_value(), "Alps")
+                self.assertEqual(page.evaluate("window.edits"), 1)
+                self.assertFalse(any(i["kind"] == "scrivi" and i["name"] == "Headline"
+                                     for i in controls()))
+                invoke("premi", "Preview")
+                page.get_by_text("Done", exact=True).wait_for(timeout=2000)
+            finally:
+                browser.close()
+
+
 if __name__ == "__main__":
     if sys.argv[1:] == ["--smoke"]:
         with tempfile.TemporaryDirectory() as d:

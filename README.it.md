@@ -1,12 +1,22 @@
 # Jarvis Desktop
 
-[English](README.md) · [Scarica per Windows x64](https://github.com/francescogruner/jarvis-desktop/releases/latest/download/Jarvis-Desktop-Setup-x64.exe) · [Versioni e impronte](https://github.com/francescogruner/jarvis-desktop/releases)
+**Controlla le applicazioni Windows con la voce o con la tastiera.** Scegli il modello, approvi le azioni e decidi quando condividere lo schermo.
+
+**[Scarica per Windows x64](https://github.com/francescogruner/jarvis-desktop/releases/latest/download/Jarvis-Desktop-Setup-x64.exe)** · [Guarda il video in italiano](https://github.com/francescogruner/jarvis-desktop/releases/download/v0.1.1/Jarvis-Desktop-demo-IT.mp4) · [Versioni e impronte](https://github.com/francescogruner/jarvis-desktop/releases) · [English](README.md)
+
+<a href="https://github.com/francescogruner/jarvis-desktop/releases/download/v0.1.1/Jarvis-Desktop-demo-IT.mp4"><img src="docs/browser-demo.gif" width="864" alt="Due finestre di Chrome si scambiano di posto. Jarvis cerca una copertina, la seleziona, scrive il titolo e apre l’anteprima."></a>
+
+**Due finestre di Chrome, cinque azioni.** Registrazione a velocità reale su due pagine di prova locali. Uno script dispone le finestre e stabilisce la sequenza. Il componente Windows di Jarvis scrive la ricerca, preme Search, seleziona una copertina, inserisce il titolo e apre l’anteprima. Le due pagine condividono la copertina scelta. In questa prova il modello IA non prende decisioni.
+
+In una [prova separata su due monitor](docs/two-monitors.png) con controlli WinForms, la finestra di partenza ha mantenuto il focus in tutti i 106 campionamenti. Jarvis ha bloccato entrambi i tentativi di sovrascrittura. Altre applicazioni possono cambiare il focus.
+
+**Cercavi la versione del 2025?** [Jarvis Voice Assistant](https://github.com/francescogruner/Jarvis-Voice-Assistant) raccoglie le versioni Gemini e Ollama con Faster-Whisper e VibeVoice. Il progetto Desktop aggiunge il controllo delle applicazioni Windows e ha una propria cronologia.
 
 ## Installazione rapida
 
 Apri il programma di installazione, premi **Installa** e avvia **Jarvis Desktop** dal menu Start. Si apre una scheda locale. Scegli **Controlla il PC** per una prima prova senza account, modelli o microfono. Il controllo legge le risorse e lo stato di Windows. Non modifica impostazioni.
 
-Il pacchetto x64 per utente include Python, il ponte Windows e le dipendenze di base. Questo primo installer non ha firma Authenticode. Confronta la sua impronta con il file SHA256SUMS.txt nella stessa versione. Per la parte IA serve un modello sul PC o una chiave OpenAI con il tuo consenso. La voce italiana offline con Vosk e i moduli OCR richiedono [l’installazione da sorgente](#installazione). Le opzioni avanzate sono sotto **Mouse, tastiera e voce**. Per rimuovere il programma usa **App installate** in Windows.
+Il pacchetto x64 per utente include Python, il ponte Windows e le dipendenze di base. Questo installer non ha firma Authenticode. Confronta la sua impronta con il file SHA256SUMS.txt nella stessa versione. Per la parte IA serve un modello sul PC o una chiave OpenAI con il tuo consenso. La voce italiana offline con Vosk e i moduli OCR richiedono [l’installazione da sorgente](#installazione). Le opzioni avanzate sono sotto **Mouse, tastiera e voce**. Per rimuovere il programma usa **App installate** in Windows.
 
 Assistente sperimentale per Windows. Scrivi o detta un obiettivo in italiano, segui la proposta sullo schermo e decidi se autorizzare il prossimo passaggio. Puoi cambiare idea mentre Jarvis lavora.
 
